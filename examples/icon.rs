@@ -1,11 +1,13 @@
 //! Draws the zipix app icon (1024×1024 PNG).
 //!
 //! `cargo run --release --example icon -- assets/icon.png`
+//! (also writes `assets/zipix.ico` for Windows)
 //!
 //! A violet→pink rounded square holding a photo (sky, sun, mountains)
 //! framed by white crop brackets. Shapes are drawn with signed distance
 //! functions and 4×4 supersampling for smooth edges.
 
+use image::codecs::ico::{IcoEncoder, IcoFrame};
 use image::{Rgba, RgbaImage};
 
 const SIZE: u32 = 1024;
@@ -103,7 +105,16 @@ fn sample(x: f32, y: f32) -> Color {
     }
     let (pl, pt) = (CARD_X - CARD_HW + BORDER, CARD_Y - CARD_HH + BORDER);
     let (pr, pb) = (CARD_X + CARD_HW - BORDER, CARD_Y + CARD_HH - BORDER);
-    if rrect(x, y, CARD_X, CARD_Y, CARD_HW - BORDER, CARD_HH - BORDER, 24.0) <= 0.0 {
+    if rrect(
+        x,
+        y,
+        CARD_X,
+        CARD_Y,
+        CARD_HW - BORDER,
+        CARD_HH - BORDER,
+        24.0,
+    ) <= 0.0
+    {
         // Sky.
         let t = (y - pt) / (pb - pt);
         px = over(px, mix(hex(0x7DD3FC), hex(0xFBCFE8), t), 1.0);
@@ -112,11 +123,25 @@ fn sample(x: f32, y: f32) -> Color {
             px = over(px, hex(0xFFC93C), 1.0);
         }
         // Back and front mountains.
-        let back = [(pl, pb), (pl, pb - 120.0), (pl + 150.0, pt + 128.0), (pl + 300.0, pb - 70.0), (pr, pb - 150.0), (pr, pb)];
+        let back = [
+            (pl, pb),
+            (pl, pb - 120.0),
+            (pl + 150.0, pt + 128.0),
+            (pl + 300.0, pb - 70.0),
+            (pr, pb - 150.0),
+            (pr, pb),
+        ];
         if inside_polygon(x, y, &back) {
             px = over(px, hex(0x8B7BFF), 1.0);
         }
-        let front = [(pl, pb), (pl + 70.0, pb - 90.0), (pl + 230.0, pt + 190.0), (pr - 60.0, pb - 20.0), (pr, pb - 40.0), (pr, pb)];
+        let front = [
+            (pl, pb),
+            (pl + 70.0, pb - 90.0),
+            (pl + 230.0, pt + 190.0),
+            (pr - 60.0, pb - 20.0),
+            (pr, pb - 40.0),
+            (pr, pb),
+        ];
         if inside_polygon(x, y, &front) {
             px = over(px, hex(0x5B3CF0), 1.0);
         }
@@ -126,13 +151,38 @@ fn sample(x: f32, y: f32) -> Color {
     let (l, r) = (CARD_X - CARD_HW - GAP, CARD_X + CARD_HW + GAP);
     let (t, b) = (CARD_Y - CARD_HH - GAP, CARD_Y + CARD_HH + GAP);
     let mut bracket = f32::MAX;
-    for (cx, cy, sx, sy) in [(l, t, 1.0, 1.0), (r, t, -1.0, 1.0), (l, b, 1.0, -1.0), (r, b, -1.0, -1.0)] {
+    for (cx, cy, sx, sy) in [
+        (l, t, 1.0, 1.0),
+        (r, t, -1.0, 1.0),
+        (l, b, 1.0, -1.0),
+        (r, b, -1.0, -1.0),
+    ] {
         // Horizontal and vertical arm, each a capsule starting at the corner.
-        let h = rrect(x, y, cx + sx * (ARM / 2.0 - THICK / 2.0), cy, ARM / 2.0, THICK / 2.0, THICK / 2.0);
-        let v = rrect(x, y, cx, cy + sy * (ARM / 2.0 - THICK / 2.0), THICK / 2.0, ARM / 2.0, THICK / 2.0);
+        let h = rrect(
+            x,
+            y,
+            cx + sx * (ARM / 2.0 - THICK / 2.0),
+            cy,
+            ARM / 2.0,
+            THICK / 2.0,
+            THICK / 2.0,
+        );
+        let v = rrect(
+            x,
+            y,
+            cx,
+            cy + sy * (ARM / 2.0 - THICK / 2.0),
+            THICK / 2.0,
+            ARM / 2.0,
+            THICK / 2.0,
+        );
         bracket = bracket.min(h.min(v));
     }
-    px = over(px, [0.1, 0.0, 0.25, 0.25], 1.0 - smoothstep(-4.0, 14.0, bracket - 3.0));
+    px = over(
+        px,
+        [0.1, 0.0, 0.25, 0.25],
+        1.0 - smoothstep(-4.0, 14.0, bracket - 3.0),
+    );
     if bracket <= 0.0 {
         px = over(px, hex(0xFFFFFF), 1.0);
     }
@@ -141,7 +191,9 @@ fn sample(x: f32, y: f32) -> Color {
 }
 
 fn main() {
-    let out = std::env::args().nth(1).unwrap_or_else(|| "assets/icon.png".to_owned());
+    let out = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "assets/icon.png".to_owned());
     let n = (SAMPLES * SAMPLES) as f32;
     let img = RgbaImage::from_fn(SIZE, SIZE, |px, py| {
         let mut acc = [0.0f32; 4];
@@ -162,11 +214,40 @@ fn main() {
         if a <= 0.0 {
             return Rgba([0, 0, 0, 0]);
         }
-        Rgba([ch(acc[0] / acc[3]), ch(acc[1] / acc[3]), ch(acc[2] / acc[3]), ch(a)])
+        Rgba([
+            ch(acc[0] / acc[3]),
+            ch(acc[1] / acc[3]),
+            ch(acc[2] / acc[3]),
+            ch(a),
+        ])
     });
     if let Some(dir) = std::path::Path::new(&out).parent() {
         std::fs::create_dir_all(dir).expect("create output folder");
     }
     img.save(&out).expect("write icon");
     println!("wrote {out}");
+
+    // Windows icon next to it: several sizes in one .ico, embedded by build.rs.
+    let ico = std::path::Path::new(&out).with_file_name("zipix.ico");
+    let resized: Vec<RgbaImage> = [16, 24, 32, 48, 64, 128, 256]
+        .iter()
+        .map(|&s| image::imageops::resize(&img, s, s, image::imageops::FilterType::Lanczos3))
+        .collect();
+    let frames: Vec<IcoFrame> = resized
+        .iter()
+        .map(|i| {
+            IcoFrame::as_png(
+                i.as_raw(),
+                i.width(),
+                i.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .expect("encode ico frame")
+        })
+        .collect();
+    let file = std::fs::File::create(&ico).expect("create ico");
+    IcoEncoder::new(std::io::BufWriter::new(file))
+        .encode_images(&frames)
+        .expect("write ico");
+    println!("wrote {}", ico.display());
 }

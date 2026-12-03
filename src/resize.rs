@@ -133,13 +133,19 @@ impl Crop {
     }
 }
 
-/// Per-photo edits, applied before resizing: rotate, then flip, then crop.
+/// Straightening range, in degrees either way.
+pub const MAX_ANGLE: f32 = 45.0;
+
+/// Per-photo edits, applied before resizing: rotate, flip, straighten, then crop.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Edits {
     /// Clockwise quarter turns, 0..=3.
     pub quarter_turns: u8,
     pub flip_h: bool,
     pub flip_v: bool,
+    /// Free straightening angle in degrees, clockwise, within ±[`MAX_ANGLE`].
+    /// The image is zoomed so the rotated picture still fills the frame.
+    pub angle: f32,
     pub crop: Option<Crop>,
 }
 
@@ -148,7 +154,12 @@ impl Edits {
         self.quarter_turns == 0
             && !self.flip_h
             && !self.flip_v
+            && !self.is_straightened()
             && self.crop.is_none_or(Crop::is_full)
+    }
+
+    pub fn is_straightened(&self) -> bool {
+        self.angle.abs() >= 0.01
     }
 
     // A rotation after a flip equals the opposite flip after the rotation
@@ -165,13 +176,17 @@ impl Edits {
         self.crop = self.crop.map(Crop::rotate_ccw);
     }
 
+    // Mirroring reverses the direction of the straightening (H∘S(a) = S(-a)∘H),
+    // while quarter turns commute with it.
     pub fn flip_horizontal(&mut self) {
         self.flip_h = !self.flip_h;
+        self.angle = -self.angle;
         self.crop = self.crop.map(Crop::flip_h);
     }
 
     pub fn flip_vertical(&mut self) {
         self.flip_v = !self.flip_v;
+        self.angle = -self.angle;
         self.crop = self.crop.map(Crop::flip_v);
     }
 
@@ -184,7 +199,7 @@ impl Edits {
         }
     }
 
-    /// Rotate and flip, without cropping.
+    /// Rotate, flip and straighten, without cropping.
     pub fn orient(&self, img: &DynamicImage) -> DynamicImage {
         let mut out = match self.quarter_turns % 4 {
             1 => img.rotate90(),
@@ -197,6 +212,9 @@ impl Edits {
         }
         if self.flip_v {
             out = out.flipv();
+        }
+        if self.is_straightened() {
+            out = straighten(&out, self.angle);
         }
         out
     }
@@ -220,6 +238,73 @@ impl Edits {
             }
         }
     }
+}
+
+/// Zoom needed for an image rotated by `degrees` to still cover its own frame.
+pub fn straighten_zoom(w: f32, h: f32, degrees: f32) -> f32 {
+    let (s, c) = degrees.to_radians().abs().sin_cos();
+    ((w * c + h * s) / w).max((w * s + h * c) / h)
+}
+
+/// Rotate `img` by `degrees` clockwise about its center, keeping its size and
+/// zooming in just enough that no empty corners appear. Bilinear sampling.
+pub fn straighten(img: &DynamicImage, degrees: f32) -> DynamicImage {
+    let src = img.to_rgba8();
+    let (w, h) = src.dimensions();
+    // Image sides are far below f32's exact-integer limit.
+    #[allow(clippy::cast_precision_loss)]
+    let (wf, hf) = (w as f32, h as f32);
+    let zoom = straighten_zoom(wf, hf, degrees);
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (cx, cy) = (wf / 2.0, hf / 2.0);
+
+    let mut out = image::RgbaImage::new(w, h);
+    let row_bytes = w as usize * 4;
+    let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let rows_per = (h as usize).div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (chunk_index, chunk) in out.chunks_mut(rows_per * row_bytes).enumerate() {
+            let src = &src;
+            scope.spawn(move || {
+                for (r, row) in chunk.chunks_mut(row_bytes).enumerate() {
+                    #[allow(clippy::cast_precision_loss)]
+                    let y = (chunk_index * rows_per + r) as f32 + 0.5 - cy;
+                    for (x, px) in row.chunks_mut(4).enumerate() {
+                        #[allow(clippy::cast_precision_loss)]
+                        let x = x as f32 + 0.5 - cx;
+                        // Inverse mapping: rotate back by -angle and undo the zoom.
+                        let sx = (x * cos + y * sin) / zoom + cx - 0.5;
+                        let sy = (-x * sin + y * cos) / zoom + cy - 0.5;
+                        px.copy_from_slice(&bilinear(src, sx, sy));
+                    }
+                }
+            });
+        }
+    });
+    if img.color().has_alpha() {
+        DynamicImage::ImageRgba8(out)
+    } else {
+        DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(out).to_rgb8())
+    }
+}
+
+fn bilinear(img: &image::RgbaImage, x: f32, y: f32) -> [u8; 4] {
+    let (w, h) = img.dimensions();
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
+    let (x, y) = (x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+    // Truncation is the floor here because x and y are non-negative.
+    let (x0, y0) = (x as u32, y as u32);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+    let (p00, p10) = (img.get_pixel(x0, y0).0, img.get_pixel(x1, y0).0);
+    let (p01, p11) = (img.get_pixel(x0, y1).0, img.get_pixel(x1, y1).0);
+    std::array::from_fn(|i| {
+        let top = f32::from(p00[i]) * (1.0 - fx) + f32::from(p10[i]) * fx;
+        let bottom = f32::from(p01[i]) * (1.0 - fx) + f32::from(p11[i]) * fx;
+        // Result is a blend of u8 values, so it stays within 0..=255.
+        (top * (1.0 - fy) + bottom * fy).round() as u8
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -637,6 +722,59 @@ mod tests {
             pixels(&e.orient(&img)),
             pixels(&img.flipv().rotate270().fliph())
         );
+    }
+
+    #[test]
+    fn straighten_keeps_size_and_fills_corners() {
+        // Solid red image: after straightening every pixel must still be red
+        // (no transparent or black corners leak in).
+        let img = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            160,
+            90,
+            image::Rgb([200, 10, 10]),
+        ));
+        let out = straighten(&img, 17.0);
+        assert_eq!((out.width(), out.height()), (160, 90));
+        assert!(out.to_rgb8().pixels().all(|p| p.0 == [200, 10, 10]));
+        // Zoom is 1 at 0° and grows with the angle.
+        assert!((straighten_zoom(160.0, 90.0, 0.0) - 1.0).abs() < 1e-6);
+        assert!(straighten_zoom(160.0, 90.0, 10.0) > 1.2);
+    }
+
+    #[test]
+    fn straighten_rotates_clockwise() {
+        // A horizontal line through the center, rotated clockwise, drops on
+        // the right side and rises on the left.
+        let img = DynamicImage::ImageRgb8(image::RgbImage::from_fn(200, 200, |_, y| {
+            if (98..102).contains(&y) {
+                image::Rgb([255, 255, 255])
+            } else {
+                image::Rgb([0, 0, 0])
+            }
+        }));
+        let out = straighten(&img, 20.0).to_rgb8();
+        let brightest_row = |x: u32| (0..200).max_by_key(|&y| out.get_pixel(x, y).0[0]).unwrap();
+        assert!(brightest_row(170) > 110, "right side should be lower");
+        assert!(brightest_row(30) < 90, "left side should be higher");
+    }
+
+    #[test]
+    fn flip_mirrors_the_angle() {
+        let img = DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 30, |x, y| {
+            image::Rgb([(x * 6) as u8, (y * 8) as u8, 0])
+        }));
+        let mut e = Edits {
+            angle: 12.0,
+            ..Edits::default()
+        };
+        e.flip_horizontal();
+        assert_eq!(
+            pixels(&e.orient(&img)),
+            pixels(&straighten(&img, 12.0).fliph())
+        );
+        // Quarter turns keep the angle.
+        e.rotate_cw();
+        assert!((e.angle + 12.0).abs() < 1e-6);
     }
 
     #[test]

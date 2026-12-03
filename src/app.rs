@@ -17,13 +17,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use image::{DynamicImage, ImageFormat};
 
-use crate::resize::{self, Crop, Edits, OutputFormat, Settings, SizeMode};
+use crate::resize::{self, Crop, Edits, MAX_ANGLE, OutputFormat, Settings, SizeMode};
 
 /// Longest side of the on-screen preview (sharp on 2x displays).
 const PREVIEW_MAX: u32 = 2048;
 const THUMB_MAX: u32 = 240;
 /// Wait this long after a settings change before re-rendering the preview.
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(180);
+/// Shorter wait in crop mode, where only the screen-sized image is redrawn.
+const CROP_DEBOUNCE: Duration = Duration::from_millis(40);
 /// Smallest crop, as a fraction of the image side.
 const MIN_CROP: f32 = 0.02;
 /// Space around the image in crop mode, in pixels.
@@ -212,10 +214,11 @@ struct Source {
 
 struct Rendered {
     source: Source,
-    after: Arc<RenderImage>,
+    /// The export result; skipped in crop mode, where only `oriented` is shown.
+    after: Option<Arc<RenderImage>>,
     /// Rotated/flipped but uncropped, for the crop tool.
     oriented: Arc<RenderImage>,
-    info: PreviewInfo,
+    info: Option<PreviewInfo>,
 }
 
 #[derive(Default)]
@@ -260,6 +263,8 @@ pub struct Zipix {
     suffix: Entity<InputState>,
     percent: Entity<SliderState>,
     quality: Entity<SliderState>,
+    /// Straightening angle, shown in crop mode.
+    straighten: Entity<SliderState>,
 
     exporting: usize,
     _subscriptions: Vec<Subscription>,
@@ -296,7 +301,30 @@ impl Zipix {
                 .default_value(85.0)
         });
 
+        let straighten = cx.new(|_| {
+            SliderState::new()
+                .min(-MAX_ANGLE)
+                .max(MAX_ANGLE)
+                .step(0.1)
+                .default_value(0.0)
+        });
+
         let mut subs = Vec::new();
+        subs.push(cx.subscribe(&straighten, |this, _, ev: &SliderEvent, cx| {
+            let (SliderEvent::Change(v) | SliderEvent::Release(v)) = ev;
+            let Some(i) = this.selected.filter(|_| this.crop_mode) else {
+                return;
+            };
+            let angle = v.end().clamp(-MAX_ANGLE, MAX_ANGLE);
+            if (this.photos[i].edits.angle - angle).abs() > f32::EPSILON {
+                this.photos[i].edits.angle = angle;
+                this.refresh_preview(true, cx);
+            }
+            if matches!(ev, SliderEvent::Release(_)) {
+                this.update_thumb(i);
+            }
+            cx.notify();
+        }));
         for input in [&width, &height, &edge, &max_kb] {
             subs.push(cx.subscribe(input, |this, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -339,6 +367,7 @@ impl Zipix {
             suffix,
             percent,
             quality,
+            straighten,
             exporting: 0,
             _subscriptions: subs,
         };
@@ -384,6 +413,15 @@ impl Zipix {
             self.select(0, cx);
         }
         cx.notify();
+    }
+
+    /// Add files opened from Finder ("Open With") and show the first one.
+    pub fn open_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let first = paths.first().cloned();
+        self.add_paths(paths, cx);
+        if let Some(i) = first.and_then(|p| self.photos.iter().position(|ph| ph.path == p)) {
+            self.select(i, cx);
+        }
     }
 
     fn load_thumbnail(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -551,14 +589,22 @@ impl Zipix {
         Some((w as f32, h as f32))
     }
 
-    fn toggle_crop(&mut self, cx: &mut Context<Self>) {
+    fn toggle_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.crop_mode {
             self.finish_crop(cx);
-        } else if self.selected.is_some() && !self.busy() {
+        } else if let Some(angle) = self.current().map(|p| p.edits.angle)
+            && !self.busy()
+        {
             self.crop_mode = true;
             self.show_before = false;
-            cx.notify();
+            self.set_straighten_slider(angle, window, cx);
+            self.refresh_preview(false, cx);
         }
+    }
+
+    fn set_straighten_slider(&self, angle: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.straighten
+            .update(cx, |s, cx| s.set_value(angle, window, cx));
     }
 
     fn finish_crop(&mut self, cx: &mut Context<Self>) {
@@ -670,9 +716,15 @@ impl Zipix {
 
         let cached = self.source.clone().filter(|s| s.path == path);
         let settings = self.settings(cx);
+        let oriented_only = self.crop_mode;
+        let wait = if oriented_only {
+            CROP_DEBOUNCE
+        } else {
+            PREVIEW_DEBOUNCE
+        };
         cx.spawn(async move |this, cx| {
             if debounce {
-                cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
+                cx.background_executor().timer(wait).await;
                 let stale = this
                     .read_with(cx, |this, _| this.preview.generation != generation)
                     .unwrap_or(true);
@@ -681,12 +733,14 @@ impl Zipix {
                 }
             }
             let result = cx
-                .background_spawn(async move { render_preview(path, cached, &settings, &edits) })
+                .background_spawn(async move {
+                    render_preview(path, cached, &settings, &edits, oriented_only)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if this.preview.generation != generation {
                     if let Ok(r) = result {
-                        this.garbage.extend([r.after, r.oriented]);
+                        this.garbage.extend(r.after.into_iter().chain([r.oriented]));
                     }
                     return;
                 }
@@ -701,10 +755,14 @@ impl Zipix {
                             this.garbage.extend(this.source.take().map(|s| s.before));
                         }
                         this.preview.before = Some(r.source.before.clone());
-                        this.garbage.extend(this.preview.after.replace(r.after));
+                        if let Some(after) = r.after {
+                            this.garbage.extend(this.preview.after.replace(after));
+                        }
                         this.garbage
                             .extend(this.preview.oriented.replace(r.oriented));
-                        this.preview.info = Some(r.info);
+                        if let Some(info) = r.info {
+                            this.preview.info = Some(info);
+                        }
                         this.source = Some(r.source);
                     }
                     Err(e) => this.preview.error = Some(e),
@@ -862,7 +920,7 @@ impl Zipix {
         label: &'static str,
         tooltip: &'static str,
         cx: &mut Context<Self>,
-        on_click: fn(&mut Self, &mut Context<Self>),
+        on_click: fn(&mut Self, &mut Window, &mut Context<Self>),
     ) -> Button {
         Button::new(id)
             .small()
@@ -870,7 +928,7 @@ impl Zipix {
             .label(label)
             .tooltip(tooltip)
             .disabled(self.busy())
-            .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
     }
 
     fn render_toolbar(&self, photo: &Photo, cx: &mut Context<Self>) -> Div {
@@ -900,15 +958,34 @@ impl Zipix {
                         this.set_aspect(Aspect::ALL[i].0, cx);
                     },
                 ))
+                .child(div().w(px(12.)))
+                .child(div().text_sm().text_color(muted).child("Straighten"))
+                .child(
+                    div()
+                        .w(px(160.))
+                        .h(px(20.))
+                        .flex_none()
+                        .child(Slider::new(&self.straighten)),
+                )
+                .child(
+                    div()
+                        .w(px(48.))
+                        .text_sm()
+                        .child(format!("{:+.1}°", photo.edits.angle)),
+                )
                 .child(div().flex_1())
                 .child(self.tool(
                     "crop-reset",
-                    "Reset crop",
-                    "Use the whole image",
+                    "Reset",
+                    "Undo crop and straightening",
                     cx,
-                    |this, cx| {
+                    |this, window, cx| {
                         this.aspect = Aspect::Free;
-                        this.edit(cx, |e| e.crop = None);
+                        this.edit(cx, |e| {
+                            e.crop = None;
+                            e.angle = 0.0;
+                        });
+                        this.set_straighten_slider(0.0, window, cx);
                     },
                 ))
                 .child(
@@ -953,22 +1030,26 @@ impl Zipix {
         .child(div().text_sm().text_color(muted).truncate().child(original))
         .child(div().flex_1())
         .when(self.preview.busy, |el| el.child(Spinner::new().small()))
-        .child(self.tool("rot-l", "↺", "Rotate left (⌘[)", cx, |this, cx| {
-            this.edit(cx, Edits::rotate_ccw)
-        }))
         .child(
-            self.tool("rot-r", "↻", "Rotate right (⌘])", cx, |this, cx| {
+            self.tool("rot-l", "↺", "Rotate left (⌘[)", cx, |this, _, cx| {
+                this.edit(cx, Edits::rotate_ccw)
+            }),
+        )
+        .child(
+            self.tool("rot-r", "↻", "Rotate right (⌘])", cx, |this, _, cx| {
                 this.edit(cx, Edits::rotate_cw)
             }),
         )
         .child(
-            self.tool("flip-h", "⇆", "Flip horizontally", cx, |this, cx| {
+            self.tool("flip-h", "⇆", "Flip horizontally", cx, |this, _, cx| {
                 this.edit(cx, Edits::flip_horizontal)
             }),
         )
-        .child(self.tool("flip-v", "⇅", "Flip vertically", cx, |this, cx| {
-            this.edit(cx, Edits::flip_vertical)
-        }))
+        .child(
+            self.tool("flip-v", "⇅", "Flip vertically", cx, |this, _, cx| {
+                this.edit(cx, Edits::flip_vertical)
+            }),
+        )
         .child(self.tool(
             "crop",
             "Crop",
@@ -982,7 +1063,7 @@ impl Zipix {
                 "Reset",
                 "Undo all edits on this photo",
                 cx,
-                |this, cx| {
+                |this, _, cx| {
                     this.edit(cx, |e| *e = Edits::default());
                 },
             ))
@@ -991,7 +1072,7 @@ impl Zipix {
                 "Apply to all",
                 "Copy these edits to every photo",
                 cx,
-                |this, cx| {
+                |this, _, cx| {
                     let Some(edits) = this.current().map(|p| p.edits) else {
                         return;
                     };
@@ -1841,6 +1922,7 @@ fn render_preview(
     cached: Option<Source>,
     settings: &Settings,
     edits: &Edits,
+    oriented_only: bool,
 ) -> Result<Rendered, String> {
     let source = match cached {
         Some(s) => s,
@@ -1857,6 +1939,15 @@ fn render_preview(
             }
         }
     };
+    let oriented = to_render_image(&edits.orient(&source.display));
+    if oriented_only {
+        return Ok(Rendered {
+            source,
+            after: None,
+            oriented,
+            info: None,
+        });
+    }
     let rendered =
         resize::render(&source.image, source.format, settings, edits).map_err(|e| e.to_string())?;
     // For lossy output, show the re-decoded file so compression artifacts are visible.
@@ -1872,13 +1963,12 @@ fn render_preview(
         format: rendered.format,
         over_limit: rendered.over_limit,
     };
-    let after = to_render_image(&fit(&shown, PREVIEW_MAX));
-    let oriented = to_render_image(&edits.orient(&source.display));
+    let after = Some(to_render_image(&fit(&shown, PREVIEW_MAX)));
     Ok(Rendered {
         source,
         after,
         oriented,
-        info,
+        info: Some(info),
     })
 }
 
