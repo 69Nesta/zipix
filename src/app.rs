@@ -1315,7 +1315,24 @@ impl Zipix {
                 .into_any_element()
         };
 
+        let crop_size = self
+            .oriented_dims()
+            .filter(|_| self.crop_mode)
+            .map(|(w, h)| {
+                let c = photo.edits.crop.unwrap_or(Crop::FULL);
+                // Rounded pixel counts of a crop, well within u32.
+                ((w * c.w).round() as u32, (h * c.h).round() as u32)
+            });
         let info: AnyElement = match (&self.preview.error, &self.preview.info) {
+            // While cropping, show the live crop size instead of the export result.
+            _ if crop_size.is_some() => {
+                let (cw, ch) = crop_size.unwrap_or_default();
+                h_flex()
+                    .gap_2()
+                    .child(div().text_color(muted).child("Crop →"))
+                    .child(format!("{cw}×{ch} px"))
+                    .into_any_element()
+            }
             (Some(e), _) => div()
                 .text_color(err)
                 .child(format!("Can't preview: {e}"))

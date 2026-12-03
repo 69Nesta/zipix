@@ -1,0 +1,101 @@
+<p align="center">
+  <img src="assets/icon.png" width="128" alt="zipix icon">
+</p>
+
+<h1 align="center">zipix</h1>
+
+<p align="center">
+  A lightweight, Lightroom-style desktop app to resize, crop, straighten and convert photos in batch.<br>
+  Written in Rust with <a href="https://gpui.rs">GPUI</a>, the GPU-accelerated UI framework behind the Zed editor.
+</p>
+
+![zipix main window](docs/screenshots/main.png)
+
+## Features
+
+- **Live export preview**: the large preview shows exactly what will be written, with the real
+  crop, size and JPEG compression. Below it you get the output size, format, file size and the
+  savings (e.g. *2048×1365 · JPEG · 171 KB · 88% smaller*). Toggle **Before / After** to compare.
+- **Filmstrip**: drag photos or whole folders onto the window, or use **+ Photos / + Folder**.
+  Thumbnails show your edits and a green or red dot once exported.
+- **Per-photo edits**:
+  - rotate 90° left or right, flip horizontally or vertically
+  - **crop tool** with draggable edges and corners, a rule-of-thirds grid and aspect presets
+    (Free, Original, 1:1, 4:3, 3:2, 16:9)
+  - **straighten** by any angle (±45°); the image zooms just enough to never show empty corners
+  - **Apply to all** copies one photo's edits to every photo
+- **Export settings**:
+  - sizing: width & height, long edge, percentage, exact size (crop or stretch), or no resize,
+    with an option to never enlarge
+  - format: JPEG, PNG, WebP (lossless), GIF, BMP, or keep the original format
+  - JPEG quality, and an optional **maximum file size** (zipix lowers quality, then size, until it fits)
+  - file name suffix, and an output folder (by default a `resized` folder next to each photo)
+- **Fast batch export** on all CPU cores, then **Show in Finder**.
+- **Finder "Open With"**: right-click images in Finder and choose zipix. It never becomes your default app.
+
+![Batch export done](docs/screenshots/export.png)
+
+## Install
+
+Requirements: [Rust](https://rustup.rs) 1.88 or newer. macOS is the main target; Windows and Linux
+should build too, since GPUI supports them, but they're less tested.
+
+```sh
+git clone git@github.com:69Nesta/zipix.git
+cd zipix
+make install        # macOS: builds zipix.app and copies it to /Applications
+```
+
+Or just run it from the source folder:
+
+```sh
+make run                          # optimized build
+make run ARGS="~/Pictures/trip"   # open photos or folders right away
+```
+
+## Usage
+
+1. Add photos: drop them on the window, use **+ Photos / + Folder**, or Finder's **Open With → zipix**.
+2. Pick a photo in the filmstrip, then rotate, flip, **Crop** and straighten it if needed.
+3. Choose the export settings on the right; the preview and the size readout update live.
+4. Click **Export selected** or **Export all**.
+
+### Keyboard shortcuts
+
+| Keys | Action |
+| --- | --- |
+| ← / → | Previous / next photo |
+| ⌘[ / ⌘] | Rotate left / right |
+| Enter or Esc | Leave the crop tool |
+| ⌫ / Delete | Remove the selected photo from the list (files are never deleted) |
+
+## Development
+
+```sh
+make help      # list all tasks
+make dev       # debug build and run
+make test      # unit tests
+make check     # fmt-check + clippy (warnings as errors) + tests
+make bundle    # build target/release/zipix.app with its icon
+make icon      # redraw the icon (assets/icon.png + assets/zipix.ico)
+```
+
+| Path | What it is |
+| --- | --- |
+| `src/resize.rs` | Decoding, edits (rotate / flip / straighten / crop), resizing and encoding. No UI. |
+| `src/app.rs` | The window: preview, crop tool, filmstrip, export settings. |
+| `src/main.rs` | App startup and Finder "Open With" handling. |
+| `examples/icon.rs` | Draws the app icon in code. |
+| `scripts/bundle-macos.sh` | Packages `zipix.app` and registers it with Finder. |
+| `build.rs` | Embeds the icon in the Windows `.exe`. |
+
+### Notes and limitations
+
+- WebP is written lossless (the `image` crate has no lossy WebP encoder).
+- Animated GIFs are exported as their first frame.
+- Edits live in memory: they are not saved when you quit.
+- The screenshots use generated demo landscapes, not real photos.
+
+## License
+
+[MIT](LICENSE)
