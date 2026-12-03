@@ -33,7 +33,9 @@
 - **Fast batch export** on all CPU cores, then **Show in Finder**.
 - **Finder "Open With"**: right-click images in Finder and choose zipix. It never becomes your default app.
 
-![Batch export done](docs/screenshots/export.png)
+| Crop & straighten | Batch export |
+| --- | --- |
+| ![Crop and straighten](docs/screenshots/crop.png) | ![Batch export done](docs/screenshots/export.png) |
 
 ## Install
 
