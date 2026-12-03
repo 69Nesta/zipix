@@ -16,7 +16,7 @@ use image::{DynamicImage, ImageFormat, ImageReader};
 pub const INPUT_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 
 /// How the output dimensions are derived from the input.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SizeMode {
     /// Keep the original dimensions.
     Original,
@@ -35,7 +35,7 @@ pub enum SizeMode {
     Crop { width: u32, height: u32 },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OutputFormat {
     SameAsInput,
     Jpeg,
@@ -323,6 +323,16 @@ pub struct Settings {
     pub suffix: String,
 }
 
+impl Settings {
+    /// No resize, no conversion and no size limit: an unedited photo is
+    /// copied byte for byte, keeping its quality and metadata.
+    pub fn keeps_file(&self) -> bool {
+        self.size == SizeMode::Original
+            && self.format == OutputFormat::SameAsInput
+            && self.max_bytes.is_none()
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -608,6 +618,9 @@ pub fn format_name(format: ImageFormat) -> &'static str {
 
 /// Resize one image according to `settings` and write it out.
 pub fn process(input: &Path, settings: &Settings, edits: &Edits) -> Result<Outcome, Error> {
+    if settings.keeps_file() && edits.is_identity() {
+        return copy_unchanged(input, settings);
+    }
     let (img, in_format) = decode(input)?;
     let output = output_path(input, settings.format.resolve(in_format), settings);
     if output.canonicalize().ok().as_deref() == input.canonicalize().ok().as_deref() {
@@ -630,9 +643,62 @@ pub fn process(input: &Path, settings: &Settings, edits: &Edits) -> Result<Outco
     })
 }
 
+/// Copy the file as-is, without decoding or re-encoding it.
+fn copy_unchanged(input: &Path, settings: &Settings) -> Result<Outcome, Error> {
+    let reader = ImageReader::open(input)?.with_guessed_format()?;
+    let format = reader.format().unwrap_or(ImageFormat::Png);
+    let (width, height) = reader.into_dimensions()?;
+    let output = output_path(input, format, settings);
+    if output.canonicalize().ok().as_deref() == input.canonicalize().ok().as_deref() {
+        return Err(Error::SameFile);
+    }
+    if let Some(dir) = output.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let bytes = fs::copy(input, &output)?;
+    Ok(Outcome {
+        output,
+        width,
+        height,
+        bytes,
+        over_limit: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_settings_copy_the_file_untouched() {
+        let dir = std::env::temp_dir().join(format!("zipix-copy-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.png");
+        DynamicImage::ImageRgb8(image::RgbImage::from_pixel(30, 20, image::Rgb([9, 8, 7])))
+            .save(&input)
+            .unwrap();
+        // Extra bytes after the PNG end: a re-encode would drop them, a copy keeps them.
+        let mut original = fs::read(&input).unwrap();
+        original.extend_from_slice(b"metadata");
+        fs::write(&input, &original).unwrap();
+
+        let settings = Settings {
+            size: SizeMode::Original,
+            format: OutputFormat::SameAsInput,
+            ..Settings::default()
+        };
+        assert!(settings.keeps_file());
+        let out = process(&input, &settings, &Edits::default()).unwrap();
+        assert_eq!(fs::read(&out.output).unwrap(), original);
+        assert_eq!((out.width, out.height), (30, 20));
+
+        // Any edit means the pixels change, so the file is re-encoded.
+        let mut edits = Edits::default();
+        edits.flip_horizontal();
+        let out = process(&input, &settings, &edits).unwrap();
+        assert_ne!(fs::read(&out.output).unwrap(), original);
+        fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn fit_keeps_aspect() {

@@ -8709,8 +8709,11 @@ name = "zipix"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "dirs 6.0.0",
  "gpui-kit",
  "image",
+ "serde",
+ "serde_json",
  "winresource",
 ]
 

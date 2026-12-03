@@ -17,6 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use image::{DynamicImage, ImageFormat};
 
+use crate::preset::{self, Preset, Values};
 use crate::resize::{self, Crop, Edits, MAX_ANGLE, OutputFormat, Settings, SizeMode};
 
 /// Longest side of the on-screen preview (sharp on 2x displays).
@@ -199,6 +200,8 @@ struct PreviewInfo {
     bytes: u64,
     format: ImageFormat,
     over_limit: bool,
+    /// The file will be copied as-is.
+    copied: bool,
 }
 
 /// The decoded original of the selected photo, reused while settings change.
@@ -266,6 +269,13 @@ pub struct Zipix {
     /// Straightening angle, shown in crop mode.
     straighten: Entity<SliderState>,
 
+    /// Built-in presets first, then the user's.
+    presets: Vec<Preset>,
+    /// Show every export setting, not just the preset list.
+    show_custom: bool,
+    preset_name: Entity<InputState>,
+    preset_error: Option<String>,
+
     exporting: usize,
     _subscriptions: Vec<Subscription>,
 }
@@ -298,8 +308,9 @@ impl Zipix {
                 .min(1.0)
                 .max(100.0)
                 .step(1.0)
-                .default_value(85.0)
+                .default_value(95.0)
         });
+        let preset_name = cx.new(|cx| InputState::new(window, cx).placeholder("Preset name"));
 
         let straighten = cx.new(|_| {
             SliderState::new()
@@ -332,6 +343,8 @@ impl Zipix {
                 }
             }));
         }
+        // The suffix is part of a preset; re-render to update which one is active.
+        subs.push(cx.subscribe(&suffix, |_, _, _: &InputEvent, cx| cx.notify()));
         for slider in [&percent, &quality] {
             subs.push(cx.subscribe(slider, |this, _, _: &SliderEvent, cx| {
                 this.settings_changed(cx)
@@ -353,12 +366,13 @@ impl Zipix {
             aspect: Aspect::Free,
             drag: None,
             canvas_bounds: Rc::default(),
-            mode: ModeKind::LongEdge,
+            // The "Original" preset: keep every photo as it is.
+            mode: ModeKind::Original,
             use_width: true,
             use_height: false,
             no_upscale: true,
             limit_size: false,
-            format: OutputFormat::Jpeg,
+            format: OutputFormat::SameAsInput,
             out_dir: None,
             width,
             height,
@@ -368,6 +382,13 @@ impl Zipix {
             percent,
             quality,
             straighten,
+            presets: preset::builtins()
+                .into_iter()
+                .chain(preset::load_user())
+                .collect(),
+            show_custom: false,
+            preset_name,
+            preset_error: None,
             exporting: 0,
             _subscriptions: subs,
         };
@@ -824,6 +845,126 @@ impl Zipix {
             out_dir: self.out_dir.clone(),
             suffix: self.suffix.read(cx).value().trim().to_owned(),
         }
+    }
+
+    /// The preset matching the current settings, if any.
+    fn active_preset(&self, cx: &App) -> Option<usize> {
+        let settings = self.settings(cx);
+        let values = Values::of(&settings);
+        self.presets
+            .iter()
+            .position(|p| p.values == values && p.suffix == settings.suffix)
+    }
+
+    fn apply_preset(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.presets.get(index).cloned() else {
+            return;
+        };
+        let set_input = |state: &Entity<InputState>,
+                         value: String,
+                         window: &mut Window,
+                         cx: &mut Context<Self>| {
+            state.update(cx, |s, cx| s.set_value(value, window, cx));
+        };
+        let v = p.values;
+        match v.size {
+            SizeMode::Original => self.mode = ModeKind::Original,
+            SizeMode::Fit { width, height } => {
+                self.mode = ModeKind::Fit;
+                self.use_width = width.is_some();
+                self.use_height = height.is_some();
+                if let Some(w) = width {
+                    set_input(&self.width, w.to_string(), window, cx);
+                }
+                if let Some(h) = height {
+                    set_input(&self.height, h.to_string(), window, cx);
+                }
+            }
+            SizeMode::LongEdge(e) => {
+                self.mode = ModeKind::LongEdge;
+                set_input(&self.edge, e.to_string(), window, cx);
+            }
+            SizeMode::Percent(pct) => {
+                self.mode = ModeKind::Percent;
+                self.percent
+                    .update(cx, |s, cx| s.set_value(pct as f32, window, cx));
+            }
+            SizeMode::Crop { width, height } | SizeMode::Stretch { width, height } => {
+                self.mode = if matches!(v.size, SizeMode::Crop { .. }) {
+                    ModeKind::Crop
+                } else {
+                    ModeKind::Stretch
+                };
+                set_input(&self.width, width.to_string(), window, cx);
+                set_input(&self.height, height.to_string(), window, cx);
+            }
+        }
+        self.no_upscale = v.no_upscale;
+        self.format = v.format;
+        self.quality
+            .update(cx, |s, cx| s.set_value(f32::from(v.quality), window, cx));
+        self.limit_size = v.max_kb.is_some();
+        if let Some(kb) = v.max_kb {
+            set_input(&self.max_kb, kb.to_string(), window, cx);
+        }
+        set_input(&self.suffix, p.suffix, window, cx);
+        self.preset_error = None;
+        self.settings_changed(cx);
+    }
+
+    /// Save the current settings as a user preset (replacing one with the same name).
+    fn save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.preset_name.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.preset_error = Some("Give the preset a name".into());
+            cx.notify();
+            return;
+        }
+        if self
+            .presets
+            .iter()
+            .any(|p| p.builtin && p.name.eq_ignore_ascii_case(&name))
+        {
+            self.preset_error = Some("A built-in preset already has that name".into());
+            cx.notify();
+            return;
+        }
+        let settings = self.settings(cx);
+        let new = Preset {
+            name,
+            suffix: settings.suffix.clone(),
+            values: Values::of(&settings),
+            builtin: false,
+        };
+        match self
+            .presets
+            .iter_mut()
+            .find(|p| !p.builtin && p.name.eq_ignore_ascii_case(&new.name))
+        {
+            Some(existing) => *existing = new,
+            None => self.presets.push(new),
+        }
+        self.persist_presets();
+        if self.preset_error.is_none() {
+            self.preset_name
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.show_custom = false;
+        }
+        cx.notify();
+    }
+
+    fn delete_preset(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.presets.get(index).is_some_and(|p| !p.builtin) {
+            self.presets.remove(index);
+            self.persist_presets();
+            cx.notify();
+        }
+    }
+
+    fn persist_presets(&mut self) {
+        self.preset_error = preset::save_user(&self.presets)
+            .err()
+            .map(|e| format!("Couldn't save presets: {e}"));
     }
 
     fn export(&mut self, indices: Vec<usize>, cx: &mut Context<Self>) {
@@ -1338,16 +1479,20 @@ impl Zipix {
                 .child(format!("Can't preview: {e}"))
                 .into_any_element(),
             (None, Some(info)) => {
-                let saving = photo.meta.as_ref().filter(|m| m.bytes > 0).map(|m| {
-                    // Precision loss is irrelevant for a percentage label.
-                    #[allow(clippy::cast_precision_loss)]
-                    let pct = 100.0 - info.bytes as f64 / m.bytes as f64 * 100.0;
-                    if pct >= 0.0 {
-                        format!(" · {pct:.0}% smaller")
-                    } else {
-                        format!(" · {:.0}% larger", -pct)
-                    }
-                });
+                let saving = if info.copied {
+                    Some(" · unchanged copy".to_owned())
+                } else {
+                    photo.meta.as_ref().filter(|m| m.bytes > 0).map(|m| {
+                        // Precision loss is irrelevant for a percentage label.
+                        #[allow(clippy::cast_precision_loss)]
+                        let pct = 100.0 - info.bytes as f64 / m.bytes as f64 * 100.0;
+                        if pct >= 0.0 {
+                            format!(" · {pct:.0}% smaller")
+                        } else {
+                            format!(" · {:.0}% larger", -pct)
+                        }
+                    })
+                };
                 h_flex()
                     .gap_2()
                     .child(div().text_color(muted).child("Export →"))
@@ -1569,8 +1714,130 @@ impl Zipix {
             )
     }
 
+    fn render_presets(&self, cx: &mut Context<Self>) -> Div {
+        let busy = self.busy();
+        let active = self.active_preset(cx);
+        let theme = cx.theme();
+        let (muted, border, primary, hover, err) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.primary,
+            theme.secondary,
+            theme.danger,
+        );
+        let row = |id: ElementId, name: SharedString, detail: SharedString, selected: bool| {
+            h_flex()
+                .id(id)
+                .px_3()
+                .py_2()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(if selected { primary } else { border })
+                .when(selected, |el| el.bg(primary.opacity(0.1)))
+                .when(!busy && !selected, |el| {
+                    el.cursor_pointer().hover(move |s| s.bg(hover))
+                })
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(name))
+                        .child(div().text_xs().text_color(muted).child(detail)),
+                )
+        };
+
+        let mut list = v_flex().gap_1p5();
+        for (i, p) in self.presets.iter().enumerate() {
+            let el = row(
+                ("preset", i).into(),
+                p.name.clone().into(),
+                p.describe().into(),
+                active == Some(i),
+            )
+            .when(!busy, |el| {
+                el.on_click(
+                    cx.listener(move |this, _, window, cx| this.apply_preset(i, window, cx)),
+                )
+            })
+            .when(!p.builtin, |el| {
+                el.child(
+                    Button::new(("delete-preset", i))
+                        .xsmall()
+                        .ghost()
+                        .label("✕")
+                        .tooltip("Delete this preset")
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.delete_preset(i, cx);
+                        })),
+                )
+            });
+            list = list.child(el);
+        }
+        if active.is_none() {
+            list = list.child(row(
+                "preset-custom".into(),
+                "Custom".into(),
+                "Your own settings, below".into(),
+                true,
+            ));
+        }
+
+        let save = active.is_none().then(|| {
+            v_flex().gap_1().child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.preset_name).small().disabled(busy)),
+                    )
+                    .child(
+                        Button::new("save-preset")
+                            .small()
+                            .outline()
+                            .label("Save preset")
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_preset(window, cx)),
+                            ),
+                    ),
+            )
+        });
+        let toggle = active.is_some().then(|| {
+            Button::new("customize")
+                .small()
+                .ghost()
+                .label(if self.show_custom {
+                    "Hide settings"
+                } else {
+                    "Customize…"
+                })
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_custom = !this.show_custom;
+                    cx.notify();
+                }))
+        });
+
+        v_flex()
+            .gap_2()
+            .child(list)
+            .children(save)
+            .children(
+                self.preset_error
+                    .clone()
+                    .map(|e| div().text_xs().text_color(err).child(e)),
+            )
+            .children(toggle.map(|t| h_flex().child(t)))
+    }
+
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy();
+        let show_details = self.show_custom || self.active_preset(cx).is_none();
+        let presets = self.render_presets(cx);
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
         let section = |title: &'static str| {
@@ -1677,19 +1944,9 @@ impl Zipix {
             None => "A “resized” folder next to each photo".into(),
         };
 
-        let body = v_flex()
-            .id("settings")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_4()
+        let details = v_flex()
             .gap_3()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Export settings"),
-            )
+            .child(div().h(px(1.)).bg(border))
             .child(section("Image sizing"))
             .child(modes)
             .child(size_controls)
@@ -1733,7 +1990,24 @@ impl Zipix {
                             .flex_1()
                             .child(Input::new(&self.suffix).small().disabled(busy)),
                     ),
+            );
+
+        let body = v_flex()
+            .id("settings")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .gap_3()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Export settings"),
             )
+            .child(section("Presets"))
+            .child(presets)
+            .when(show_details, |el| el.child(details))
             .child(div().h(px(1.)).bg(border))
             .child(section("Export location"))
             .child(caption(out_label))
@@ -1836,7 +2110,18 @@ impl Zipix {
 
 impl Render for Zipix {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        for image in self.garbage.drain(..) {
+        let garbage = std::mem::take(&mut self.garbage);
+        let live = [
+            self.preview.before.as_ref(),
+            self.preview.after.as_ref(),
+            self.preview.oriented.as_ref(),
+            self.source.as_ref().map(|s| &s.before),
+        ];
+        for image in garbage {
+            // An unchanged copy shows the original as "after": keep images still on screen.
+            if live.iter().flatten().any(|l| Arc::ptr_eq(l, &image)) {
+                continue;
+            }
             // Freeing a texture that was never uploaded is harmless.
             window.drop_image(image).ok();
         }
@@ -1965,6 +2250,25 @@ fn render_preview(
             info: None,
         });
     }
+    if settings.keeps_file() && edits.is_identity() {
+        // Exported byte for byte: the preview is the original.
+        let bytes = std::fs::metadata(&source.path).map_or(0, |m| m.len());
+        let info = PreviewInfo {
+            width: source.image.width(),
+            height: source.image.height(),
+            bytes,
+            format: source.format,
+            over_limit: false,
+            copied: true,
+        };
+        let after = Some(source.before.clone());
+        return Ok(Rendered {
+            source,
+            after,
+            oriented,
+            info: Some(info),
+        });
+    }
     let rendered =
         resize::render(&source.image, source.format, settings, edits).map_err(|e| e.to_string())?;
     // For lossy output, show the re-decoded file so compression artifacts are visible.
@@ -1979,6 +2283,7 @@ fn render_preview(
         bytes: rendered.data.len() as u64,
         format: rendered.format,
         over_limit: rendered.over_limit,
+        copied: false,
     };
     let after = Some(to_render_image(&fit(&shown, PREVIEW_MAX)));
     Ok(Rendered {

@@ -24,7 +24,12 @@
     (Free, Original, 1:1, 4:3, 3:2, 16:9)
   - **straighten** by any angle (±45°); the image zooms just enough to never show empty corners
   - **Apply to all** copies one photo's edits to every photo
-- **Export settings**:
+- **Presets**: by default zipix changes nothing (the **Original** preset: no resize, same
+  format, and unedited photos are copied byte for byte, metadata included). One click picks
+  **Web**, **Email**, **Instagram 4:5**, **4K** or **Thumbnail**. Change any setting to make it
+  **Custom**, then **Save preset** to keep it (stored in your config folder, e.g.
+  `~/Library/Application Support/zipix/presets.json`).
+- **Export settings** (under **Customize…**):
   - sizing: width & height, long edge, percentage, exact size (crop or stretch), or no resize,
     with an option to never enlarge
   - format: JPEG, PNG, WebP (lossless), GIF, BMP, or keep the original format
@@ -59,7 +64,7 @@ make run ARGS="~/Pictures/trip"   # open photos or folders right away
 
 1. Add photos: drop them on the window, use **+ Photos / + Folder**, or Finder's **Open With → zipix**.
 2. Pick a photo in the filmstrip, then rotate, flip, **Crop** and straighten it if needed.
-3. Choose the export settings on the right; the preview and the size readout update live.
+3. Pick a preset on the right, or **Customize…** the settings; the preview and the size readout update live.
 4. Click **Export selected** or **Export all**.
 
 ### Keyboard shortcuts
@@ -85,6 +90,7 @@ make icon      # redraw the icon (assets/icon.png + assets/zipix.ico)
 | Path | What it is |
 | --- | --- |
 | `src/resize.rs` | Decoding, edits (rotate / flip / straighten / crop), resizing and encoding. No UI. |
+| `src/preset.rs` | Built-in presets, and saving the user's own. |
 | `src/app.rs` | The window: preview, crop tool, filmstrip, export settings. |
 | `src/main.rs` | App startup and Finder "Open With" handling. |
 | `examples/icon.rs` | Draws the app icon in code. |
