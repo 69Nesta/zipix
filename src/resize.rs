@@ -1,0 +1,708 @@
+//! Image resizing and encoding, independent of the GUI.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
+use image::codecs::webp::WebPEncoder;
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageFormat, ImageReader};
+
+/// File extensions accepted as input.
+pub const INPUT_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
+
+/// How the output dimensions are derived from the input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizeMode {
+    /// Keep the original dimensions.
+    Original,
+    /// Fit inside `width` x `height`, keeping the aspect ratio. `None` means "any".
+    Fit {
+        width: Option<u32>,
+        height: Option<u32>,
+    },
+    /// Scale so the longer side equals this many pixels.
+    LongEdge(u32),
+    /// Scale by a percentage of the original.
+    Percent(u32),
+    /// Exact size, stretching the image (aspect ratio is not kept).
+    Stretch { width: u32, height: u32 },
+    /// Exact size, scaling to cover then center-cropping.
+    Crop { width: u32, height: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormat {
+    SameAsInput,
+    Jpeg,
+    Png,
+    WebP,
+    Gif,
+    Bmp,
+}
+
+impl OutputFormat {
+    pub const ALL: [Self; 6] = [
+        Self::SameAsInput,
+        Self::Jpeg,
+        Self::Png,
+        Self::WebP,
+        Self::Gif,
+        Self::Bmp,
+    ];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::SameAsInput => "Same",
+            Self::Jpeg => "JPEG",
+            Self::Png => "PNG",
+            Self::WebP => "WebP",
+            Self::Gif => "GIF",
+            Self::Bmp => "BMP",
+        }
+    }
+
+    pub fn resolve(self, input: ImageFormat) -> ImageFormat {
+        match self {
+            Self::SameAsInput => input,
+            Self::Jpeg => ImageFormat::Jpeg,
+            Self::Png => ImageFormat::Png,
+            Self::WebP => ImageFormat::WebP,
+            Self::Gif => ImageFormat::Gif,
+            Self::Bmp => ImageFormat::Bmp,
+        }
+    }
+}
+
+/// A crop rectangle, normalized to 0..=1 of the rotated/flipped image.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crop {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Crop {
+    pub const FULL: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+    };
+
+    pub fn is_full(self) -> bool {
+        const EPS: f32 = 1e-4;
+        self.x < EPS && self.y < EPS && self.w > 1.0 - EPS && self.h > 1.0 - EPS
+    }
+
+    fn rotate_cw(self) -> Self {
+        Self {
+            x: 1.0 - self.y - self.h,
+            y: self.x,
+            w: self.h,
+            h: self.w,
+        }
+    }
+
+    fn rotate_ccw(self) -> Self {
+        Self {
+            x: self.y,
+            y: 1.0 - self.x - self.w,
+            w: self.h,
+            h: self.w,
+        }
+    }
+
+    fn flip_h(self) -> Self {
+        Self {
+            x: 1.0 - self.x - self.w,
+            ..self
+        }
+    }
+
+    fn flip_v(self) -> Self {
+        Self {
+            y: 1.0 - self.y - self.h,
+            ..self
+        }
+    }
+}
+
+/// Per-photo edits, applied before resizing: rotate, then flip, then crop.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Edits {
+    /// Clockwise quarter turns, 0..=3.
+    pub quarter_turns: u8,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub crop: Option<Crop>,
+}
+
+impl Edits {
+    pub fn is_identity(&self) -> bool {
+        self.quarter_turns == 0
+            && !self.flip_h
+            && !self.flip_v
+            && self.crop.is_none_or(Crop::is_full)
+    }
+
+    // A rotation after a flip equals the opposite flip after the rotation
+    // (R∘H = V∘R), so rotating swaps the flip flags to keep the order rotate→flip.
+    pub fn rotate_cw(&mut self) {
+        self.quarter_turns = (self.quarter_turns + 1) % 4;
+        std::mem::swap(&mut self.flip_h, &mut self.flip_v);
+        self.crop = self.crop.map(Crop::rotate_cw);
+    }
+
+    pub fn rotate_ccw(&mut self) {
+        self.quarter_turns = (self.quarter_turns + 3) % 4;
+        std::mem::swap(&mut self.flip_h, &mut self.flip_v);
+        self.crop = self.crop.map(Crop::rotate_ccw);
+    }
+
+    pub fn flip_horizontal(&mut self) {
+        self.flip_h = !self.flip_h;
+        self.crop = self.crop.map(Crop::flip_h);
+    }
+
+    pub fn flip_vertical(&mut self) {
+        self.flip_v = !self.flip_v;
+        self.crop = self.crop.map(Crop::flip_v);
+    }
+
+    /// Dimensions after rotation (before crop).
+    pub fn oriented_dims(&self, w: u32, h: u32) -> (u32, u32) {
+        if self.quarter_turns % 2 == 1 {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    /// Rotate and flip, without cropping.
+    pub fn orient(&self, img: &DynamicImage) -> DynamicImage {
+        let mut out = match self.quarter_turns % 4 {
+            1 => img.rotate90(),
+            2 => img.rotate180(),
+            3 => img.rotate270(),
+            _ => img.clone(),
+        };
+        if self.flip_h {
+            out = out.fliph();
+        }
+        if self.flip_v {
+            out = out.flipv();
+        }
+        out
+    }
+
+    /// Rotate, flip and crop.
+    pub fn apply<'a>(&self, img: &'a DynamicImage) -> Cow<'a, DynamicImage> {
+        if self.is_identity() {
+            return Cow::Borrowed(img);
+        }
+        let oriented = self.orient(img);
+        match self.crop.filter(|c| !c.is_full()) {
+            None => Cow::Owned(oriented),
+            Some(c) => {
+                let (w, h) = (oriented.width(), oriented.height());
+                // Normalized coordinates map to pixel indices; rounding and clamping keep them in range.
+                let px = |v: f32, max: u32| ((v * max as f32).round() as u32).min(max);
+                let (x0, y0) = (px(c.x, w).min(w - 1), px(c.y, h).min(h - 1));
+                let cw = px(c.w, w).clamp(1, w - x0);
+                let ch = px(c.h, h).clamp(1, h - y0);
+                Cow::Owned(oriented.crop_imm(x0, y0, cw, ch))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub size: SizeMode,
+    /// Never make an image larger than the original.
+    pub no_upscale: bool,
+    pub format: OutputFormat,
+    /// JPEG quality, 1..=100.
+    pub quality: u8,
+    /// Optional upper bound on the output file size, in bytes.
+    pub max_bytes: Option<u64>,
+    /// Output folder. `None` writes to a `resized` folder next to each input.
+    pub out_dir: Option<PathBuf>,
+    /// Appended to the file stem, e.g. `_small`.
+    pub suffix: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            size: SizeMode::Fit {
+                width: Some(1920),
+                height: None,
+            },
+            no_upscale: true,
+            format: OutputFormat::SameAsInput,
+            quality: 85,
+            max_bytes: None,
+            out_dir: None,
+            suffix: String::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Outcome {
+    pub output: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    /// The size limit could not be reached even at minimum quality/size.
+    pub over_limit: bool,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Io(std::io::Error),
+    Image(image::ImageError),
+    SameFile,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Image(e) => write!(f, "{e}"),
+            Self::SameFile => {
+                f.write_str("output would overwrite the input; set a suffix or another folder")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<image::ImageError> for Error {
+    fn from(e: image::ImageError) -> Self {
+        Self::Image(e)
+    }
+}
+
+pub fn is_supported(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| INPUT_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+/// Supported images directly inside `dir` (not recursive), sorted by name.
+pub fn images_in_dir(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && is_supported(p))
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+/// Target dimensions for an image of `w` x `h`.
+pub fn target_dims(w: u32, h: u32, mode: SizeMode, no_upscale: bool) -> (u32, u32) {
+    let scale = |s: f64| -> (u32, u32) {
+        let s = if no_upscale { s.min(1.0) } else { s };
+        (round_dim(f64::from(w) * s), round_dim(f64::from(h) * s))
+    };
+    match mode {
+        SizeMode::Original => (w, h),
+        SizeMode::Percent(p) => scale(f64::from(p) / 100.0),
+        SizeMode::LongEdge(edge) => scale(f64::from(edge) / f64::from(w.max(h))),
+        SizeMode::Fit { width, height } => {
+            let sx = width.map(|tw| f64::from(tw) / f64::from(w));
+            let sy = height.map(|th| f64::from(th) / f64::from(h));
+            match (sx, sy) {
+                (None, None) => (w, h),
+                (Some(s), None) | (None, Some(s)) => scale(s),
+                (Some(a), Some(b)) => scale(a.min(b)),
+            }
+        }
+        SizeMode::Stretch { width, height } | SizeMode::Crop { width, height } => {
+            if no_upscale && (width > w || height > h) {
+                // Shrink the requested box proportionally so it fits in the original.
+                let s = (f64::from(w) / f64::from(width)).min(f64::from(h) / f64::from(height));
+                (
+                    round_dim(f64::from(width) * s),
+                    round_dim(f64::from(height) * s),
+                )
+            } else {
+                (width.max(1), height.max(1))
+            }
+        }
+    }
+}
+
+fn round_dim(v: f64) -> u32 {
+    // Saturating cast is intended: dimensions are always well within u32.
+    (v.round() as u32).max(1)
+}
+
+fn apply_size(img: &DynamicImage, mode: SizeMode, (tw, th): (u32, u32)) -> DynamicImage {
+    if (tw, th) == (img.width(), img.height()) {
+        return img.clone();
+    }
+    match mode {
+        SizeMode::Crop { .. } => img.resize_to_fill(tw, th, FilterType::Lanczos3),
+        _ => img.resize_exact(tw, th, FilterType::Lanczos3),
+    }
+}
+
+fn encode(img: &DynamicImage, format: ImageFormat, quality: u8) -> Result<Vec<u8>, Error> {
+    let mut buf = Vec::new();
+    match format {
+        ImageFormat::Jpeg => {
+            let enc = JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100));
+            DynamicImage::ImageRgb8(img.to_rgb8()).write_with_encoder(enc)?;
+        }
+        ImageFormat::Png => {
+            let enc =
+                PngEncoder::new_with_quality(&mut buf, CompressionType::Best, PngFilter::Adaptive);
+            img.write_with_encoder(enc)?;
+        }
+        ImageFormat::WebP => {
+            let enc = WebPEncoder::new_lossless(&mut buf);
+            DynamicImage::ImageRgba8(img.to_rgba8()).write_with_encoder(enc)?;
+        }
+        ImageFormat::Gif => {
+            DynamicImage::ImageRgba8(img.to_rgba8())
+                .write_to(&mut Cursor::new(&mut buf), ImageFormat::Gif)?;
+        }
+        other => {
+            let rgb = if img.color().has_alpha() {
+                DynamicImage::ImageRgba8(img.to_rgba8())
+            } else {
+                DynamicImage::ImageRgb8(img.to_rgb8())
+            };
+            rgb.write_to(&mut Cursor::new(&mut buf), other)?;
+        }
+    }
+    Ok(buf)
+}
+
+/// Encode under `limit` bytes: first lower JPEG quality, then shrink dimensions.
+/// Returns the data, the final image and whether the limit was still exceeded.
+fn encode_within(
+    mut img: DynamicImage,
+    format: ImageFormat,
+    quality: u8,
+    limit: u64,
+) -> Result<(Vec<u8>, DynamicImage, bool), Error> {
+    const MIN_QUALITY: u8 = 20;
+    const MAX_ROUNDS: usize = 12;
+
+    let lossy = format == ImageFormat::Jpeg;
+    let quality = quality.clamp(MIN_QUALITY, 100);
+    let mut smallest;
+    for _ in 0..MAX_ROUNDS {
+        let data = encode(&img, format, quality)?;
+        if data.len() as u64 <= limit {
+            return Ok((data, img, false));
+        }
+        smallest = data;
+        if lossy {
+            // Binary search the highest quality that still fits.
+            let (mut lo, mut hi, mut best) = (MIN_QUALITY, quality - 1, None);
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let d = encode(&img, format, mid)?;
+                if d.len() as u64 <= limit {
+                    best = Some(d);
+                    lo = mid + 1;
+                } else {
+                    smallest = d;
+                    hi = mid - 1; // mid >= MIN_QUALITY > 0
+                }
+            }
+            if let Some(d) = best {
+                return Ok((d, img, false));
+            }
+        }
+        if img.width() <= 16 || img.height() <= 16 {
+            break; // can't usefully shrink further
+        }
+        // File size scales roughly with pixel count; aim a bit under the limit.
+        let s = ((limit as f64 / smallest.len() as f64).sqrt() * 0.9).clamp(0.3, 0.9);
+        let (w, h) = (
+            round_dim(f64::from(img.width()) * s),
+            round_dim(f64::from(img.height()) * s),
+        );
+        img = img.resize_exact(w, h, FilterType::Lanczos3);
+    }
+    // Best effort: smallest encoding of the final image.
+    let data = encode(&img, format, if lossy { MIN_QUALITY } else { quality })?;
+    let over = data.len() as u64 > limit;
+    Ok((data, img, over))
+}
+
+fn extension(format: ImageFormat) -> &'static str {
+    format.extensions_str().first().copied().unwrap_or("img")
+}
+
+pub fn output_path(input: &Path, format: ImageFormat, settings: &Settings) -> PathBuf {
+    let dir = match &settings.out_dir {
+        Some(d) => d.clone(),
+        None => input.parent().unwrap_or(Path::new(".")).join("resized"),
+    };
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    dir.join(format!("{stem}{}.{}", settings.suffix, extension(format)))
+}
+
+/// Decode an image, detecting its format from content rather than extension.
+pub fn decode(input: &Path) -> Result<(DynamicImage, ImageFormat), Error> {
+    let reader = ImageReader::open(input)?.with_guessed_format()?;
+    let format = reader.format().unwrap_or(ImageFormat::Png);
+    Ok((reader.decode()?, format))
+}
+
+/// An image resized and encoded in memory, not yet written anywhere.
+pub struct Rendered {
+    pub data: Vec<u8>,
+    pub image: DynamicImage,
+    pub format: ImageFormat,
+    pub over_limit: bool,
+}
+
+/// Resize and encode `img` according to `settings`, without touching the disk.
+pub fn render(
+    img: &DynamicImage,
+    in_format: ImageFormat,
+    settings: &Settings,
+    edits: &Edits,
+) -> Result<Rendered, Error> {
+    let img = edits.apply(img);
+    let img = img.as_ref();
+    let format = settings.format.resolve(in_format);
+    let dims = target_dims(
+        img.width(),
+        img.height(),
+        settings.size,
+        settings.no_upscale,
+    );
+    let resized = apply_size(img, settings.size, dims);
+    let (data, image, over_limit) = match settings.max_bytes {
+        Some(limit) => encode_within(resized, format, settings.quality, limit)?,
+        None => (encode(&resized, format, settings.quality)?, resized, false),
+    };
+    Ok(Rendered {
+        data,
+        image,
+        format,
+        over_limit,
+    })
+}
+
+pub fn format_name(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Jpeg => "JPEG",
+        ImageFormat::Png => "PNG",
+        ImageFormat::WebP => "WebP",
+        ImageFormat::Gif => "GIF",
+        ImageFormat::Bmp => "BMP",
+        _ => "image",
+    }
+}
+
+/// Resize one image according to `settings` and write it out.
+pub fn process(input: &Path, settings: &Settings, edits: &Edits) -> Result<Outcome, Error> {
+    let (img, in_format) = decode(input)?;
+    let output = output_path(input, settings.format.resolve(in_format), settings);
+    if output.canonicalize().ok().as_deref() == input.canonicalize().ok().as_deref() {
+        return Err(Error::SameFile);
+    }
+    let rendered = render(&img, in_format, settings, edits)?;
+    drop(img);
+
+    if let Some(dir) = output.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(&output, &rendered.data)?;
+
+    Ok(Outcome {
+        output,
+        width: rendered.image.width(),
+        height: rendered.image.height(),
+        bytes: rendered.data.len() as u64,
+        over_limit: rendered.over_limit,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_keeps_aspect() {
+        let m = SizeMode::Fit {
+            width: Some(1000),
+            height: None,
+        };
+        assert_eq!(target_dims(4000, 3000, m, true), (1000, 750));
+        let m = SizeMode::Fit {
+            width: Some(1000),
+            height: Some(500),
+        };
+        assert_eq!(target_dims(4000, 3000, m, true), (667, 500));
+    }
+
+    #[test]
+    fn no_upscale_respected() {
+        let m = SizeMode::Fit {
+            width: Some(1000),
+            height: None,
+        };
+        assert_eq!(target_dims(500, 400, m, true), (500, 400));
+        assert_eq!(target_dims(500, 400, m, false), (1000, 800));
+        assert_eq!(
+            target_dims(500, 400, SizeMode::Percent(200), true),
+            (500, 400)
+        );
+        assert_eq!(
+            target_dims(
+                200,
+                100,
+                SizeMode::Crop {
+                    width: 400,
+                    height: 400
+                },
+                true
+            ),
+            (100, 100)
+        );
+    }
+
+    #[test]
+    fn percent_and_exact() {
+        assert_eq!(
+            target_dims(800, 600, SizeMode::Percent(50), true),
+            (400, 300)
+        );
+        assert_eq!(
+            target_dims(600, 800, SizeMode::LongEdge(400), true),
+            (300, 400)
+        );
+        assert_eq!(
+            target_dims(
+                800,
+                600,
+                SizeMode::Stretch {
+                    width: 300,
+                    height: 300
+                },
+                true
+            ),
+            (300, 300)
+        );
+    }
+
+    fn pixels(img: &DynamicImage) -> Vec<u8> {
+        img.to_rgb8().into_raw()
+    }
+
+    #[test]
+    fn rotation_after_flip_matches_direct_transform() {
+        // 3x2 image with a unique value per pixel.
+        let img = DynamicImage::ImageRgb8(image::RgbImage::from_fn(3, 2, |x, y| {
+            image::Rgb([(x + 3 * y) as u8, 0, 0])
+        }));
+        let mut e = Edits::default();
+        e.flip_horizontal();
+        e.rotate_cw();
+        // Expected: flip first, then rotate.
+        assert_eq!(pixels(&e.orient(&img)), pixels(&img.fliph().rotate90()));
+
+        let mut e = Edits::default();
+        e.flip_vertical();
+        e.rotate_ccw();
+        e.flip_horizontal();
+        assert_eq!(
+            pixels(&e.orient(&img)),
+            pixels(&img.flipv().rotate270().fliph())
+        );
+    }
+
+    #[test]
+    fn crop_follows_rotation_and_flip() {
+        // Mark the top-left 2x1 corner red, crop exactly to it, then rotate/flip:
+        // the crop must keep selecting only red pixels.
+        let img = DynamicImage::ImageRgb8(image::RgbImage::from_fn(4, 2, |x, y| {
+            if x < 2 && y == 0 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        }));
+        let mut e = Edits {
+            crop: Some(Crop {
+                x: 0.0,
+                y: 0.0,
+                w: 0.5,
+                h: 0.5,
+            }),
+            ..Edits::default()
+        };
+        for step in 0..6 {
+            match step % 3 {
+                0 => e.rotate_cw(),
+                1 => e.flip_horizontal(),
+                _ => e.flip_vertical(),
+            }
+            let out = e.apply(&img);
+            assert_eq!(out.width() * out.height(), 2, "step {step}");
+            assert!(
+                out.to_rgb8().pixels().all(|p| p.0 == [255, 0, 0]),
+                "step {step}"
+            );
+        }
+        for _ in 0..4 {
+            e.rotate_ccw();
+        }
+        assert_eq!(e.apply(&img).to_rgb8().pixels().count(), 2);
+    }
+
+    #[test]
+    fn end_to_end_with_size_limit() {
+        let dir = std::env::temp_dir().join(format!("zipix-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("noise.png");
+        let img = image::RgbImage::from_fn(800, 600, |x, y| {
+            image::Rgb([((x * 7) ^ (y * 13)) as u8, (x * y) as u8, (x + y * 3) as u8])
+        });
+        img.save(&input).unwrap();
+
+        let settings = Settings {
+            size: SizeMode::Crop {
+                width: 400,
+                height: 400,
+            },
+            format: OutputFormat::Jpeg,
+            max_bytes: Some(20_000),
+            suffix: "_small".into(),
+            ..Settings::default()
+        };
+        let out = process(&input, &settings, &Edits::default()).unwrap();
+        assert!(out.bytes <= 20_000, "got {} bytes", out.bytes);
+        assert!(!out.over_limit);
+        assert_eq!(out.output, dir.join("resized/noise_small.jpg"));
+        assert!(out.output.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

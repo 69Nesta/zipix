@@ -1,0 +1,1946 @@
+//! The main window: preview with edit tools, filmstrip and export settings.
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
+use gpui_kit::component::radio::{Radio, RadioGroup};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use image::{DynamicImage, ImageFormat};
+
+use crate::resize::{self, Crop, Edits, OutputFormat, Settings, SizeMode};
+
+/// Longest side of the on-screen preview (sharp on 2x displays).
+const PREVIEW_MAX: u32 = 2048;
+const THUMB_MAX: u32 = 240;
+/// Wait this long after a settings change before re-rendering the preview.
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(180);
+/// Smallest crop, as a fraction of the image side.
+const MIN_CROP: f32 = 0.02;
+/// Space around the image in crop mode, in pixels.
+const CROP_PAD: f32 = 28.0;
+
+actions!(
+    zipix,
+    [
+        SelectPrev,
+        SelectNext,
+        RemoveSelected,
+        RotateLeft,
+        RotateRight,
+        ExitCrop
+    ]
+);
+
+const CONTEXT: &str = "Zipix";
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("left", SelectPrev, Some(CONTEXT)),
+        KeyBinding::new("right", SelectNext, Some(CONTEXT)),
+        KeyBinding::new("backspace", RemoveSelected, Some(CONTEXT)),
+        KeyBinding::new("delete", RemoveSelected, Some(CONTEXT)),
+        KeyBinding::new("cmd-[", RotateLeft, Some(CONTEXT)),
+        KeyBinding::new("cmd-]", RotateRight, Some(CONTEXT)),
+        KeyBinding::new("escape", ExitCrop, Some(CONTEXT)),
+        KeyBinding::new("enter", ExitCrop, Some(CONTEXT)),
+    ]);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModeKind {
+    Fit,
+    LongEdge,
+    Percent,
+    Crop,
+    Stretch,
+    Original,
+}
+
+impl ModeKind {
+    const ALL: [(Self, &'static str); 6] = [
+        (Self::Fit, "Width & height"),
+        (Self::LongEdge, "Long edge"),
+        (Self::Percent, "Percentage"),
+        (Self::Crop, "Exact size (crop)"),
+        (Self::Stretch, "Exact size (stretch)"),
+        (Self::Original, "Don't resize"),
+    ];
+}
+
+/// Aspect ratio constraint for the crop tool.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Aspect {
+    Free,
+    Original,
+    Square,
+    R4x3,
+    R3x2,
+    R16x9,
+}
+
+impl Aspect {
+    const ALL: [(Self, &'static str); 6] = [
+        (Self::Free, "Free"),
+        (Self::Original, "Original"),
+        (Self::Square, "1:1"),
+        (Self::R4x3, "4:3"),
+        (Self::R3x2, "3:2"),
+        (Self::R16x9, "16:9"),
+    ];
+
+    /// Width/height ratio in pixels for an image of `w`×`h`; landscape ratios
+    /// turn portrait on portrait images.
+    fn ratio(self, w: f32, h: f32) -> Option<f32> {
+        let r = match self {
+            Self::Free => return None,
+            Self::Original => return Some(w / h),
+            Self::Square => 1.0,
+            Self::R4x3 => 4.0 / 3.0,
+            Self::R3x2 => 3.0 / 2.0,
+            Self::R16x9 => 16.0 / 9.0,
+        };
+        Some(if h > w { 1.0 / r } else { r })
+    }
+}
+
+/// Which part of the crop frame is being dragged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handle {
+    Move,
+    N,
+    S,
+    E,
+    W,
+    NE,
+    NW,
+    SE,
+    SW,
+}
+
+impl Handle {
+    fn is_corner(self) -> bool {
+        matches!(self, Self::NE | Self::NW | Self::SE | Self::SW)
+    }
+
+    fn cursor(self) -> CursorStyle {
+        match self {
+            Self::Move => CursorStyle::OpenHand,
+            Self::N | Self::S => CursorStyle::ResizeUpDown,
+            Self::E | Self::W => CursorStyle::ResizeLeftRight,
+            Self::NW | Self::SE => CursorStyle::ResizeUpLeftDownRight,
+            Self::NE | Self::SW => CursorStyle::ResizeUpRightDownLeft,
+        }
+    }
+
+    /// Position on the frame, as fractions of its width and height.
+    fn anchor(self) -> (f32, f32) {
+        match self {
+            Self::Move => (0.5, 0.5),
+            Self::N => (0.5, 0.0),
+            Self::S => (0.5, 1.0),
+            Self::E => (1.0, 0.5),
+            Self::W => (0.0, 0.5),
+            Self::NE => (1.0, 0.0),
+            Self::NW => (0.0, 0.0),
+            Self::SE => (1.0, 1.0),
+            Self::SW => (0.0, 1.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CropDrag {
+    handle: Handle,
+    start: Point<Pixels>,
+    rect: Crop,
+    /// On-screen size of the whole image, to convert mouse deltas to fractions.
+    view: (f32, f32),
+}
+
+enum Status {
+    Idle,
+    Exporting,
+    Done(resize::Outcome),
+    Failed(String),
+}
+
+struct Meta {
+    width: u32,
+    height: u32,
+    bytes: u64,
+}
+
+struct Photo {
+    path: PathBuf,
+    /// Small decoded copy, re-edited to refresh the thumbnail.
+    thumb_src: Option<Arc<DynamicImage>>,
+    thumb: Option<Arc<RenderImage>>,
+    meta: Option<Meta>,
+    load_error: Option<String>,
+    edits: Edits,
+    status: Status,
+}
+
+struct PreviewInfo {
+    width: u32,
+    height: u32,
+    bytes: u64,
+    format: ImageFormat,
+    over_limit: bool,
+}
+
+/// The decoded original of the selected photo, reused while settings change.
+#[derive(Clone)]
+struct Source {
+    path: PathBuf,
+    image: Arc<DynamicImage>,
+    /// Screen-sized copy of the original.
+    display: Arc<DynamicImage>,
+    format: ImageFormat,
+    before: Arc<RenderImage>,
+}
+
+struct Rendered {
+    source: Source,
+    after: Arc<RenderImage>,
+    /// Rotated/flipped but uncropped, for the crop tool.
+    oriented: Arc<RenderImage>,
+    info: PreviewInfo,
+}
+
+#[derive(Default)]
+struct Preview {
+    path: Option<PathBuf>,
+    before: Option<Arc<RenderImage>>,
+    after: Option<Arc<RenderImage>>,
+    oriented: Option<Arc<RenderImage>>,
+    info: Option<PreviewInfo>,
+    error: Option<String>,
+    busy: bool,
+    generation: u64,
+}
+
+pub struct Zipix {
+    focus: FocusHandle,
+    photos: Vec<Photo>,
+    selected: Option<usize>,
+    show_before: bool,
+    source: Option<Source>,
+    preview: Preview,
+    /// Images no longer shown; their GPU textures are freed on the next frame.
+    garbage: Vec<Arc<RenderImage>>,
+
+    crop_mode: bool,
+    aspect: Aspect,
+    drag: Option<CropDrag>,
+    /// Bounds of the crop canvas from the last frame.
+    canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+
+    mode: ModeKind,
+    use_width: bool,
+    use_height: bool,
+    no_upscale: bool,
+    limit_size: bool,
+    format: OutputFormat,
+    out_dir: Option<PathBuf>,
+    width: Entity<InputState>,
+    height: Entity<InputState>,
+    edge: Entity<InputState>,
+    max_kb: Entity<InputState>,
+    suffix: Entity<InputState>,
+    percent: Entity<SliderState>,
+    quality: Entity<SliderState>,
+
+    exporting: usize,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Zipix {
+    pub fn new(initial: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut number = |value: &'static str, max: f64| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(value)
+                    .step(1.0)
+                    .min(1.0)
+                    .max(max)
+            })
+        };
+        let width = number("1920", 20_000.0);
+        let height = number("1080", 20_000.0);
+        let edge = number("2048", 20_000.0);
+        let max_kb = number("500", 1_000_000.0);
+        let suffix = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. _web"));
+        let percent = cx.new(|_| {
+            SliderState::new()
+                .min(1.0)
+                .max(200.0)
+                .step(1.0)
+                .default_value(50.0)
+        });
+        let quality = cx.new(|_| {
+            SliderState::new()
+                .min(1.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(85.0)
+        });
+
+        let mut subs = Vec::new();
+        for input in [&width, &height, &edge, &max_kb] {
+            subs.push(cx.subscribe(input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.settings_changed(cx);
+                }
+            }));
+        }
+        for slider in [&percent, &quality] {
+            subs.push(cx.subscribe(slider, |this, _, _: &SliderEvent, cx| {
+                this.settings_changed(cx)
+            }));
+        }
+
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+
+        let mut this = Self {
+            focus,
+            photos: Vec::new(),
+            selected: None,
+            show_before: false,
+            source: None,
+            preview: Preview::default(),
+            garbage: Vec::new(),
+            crop_mode: false,
+            aspect: Aspect::Free,
+            drag: None,
+            canvas_bounds: Rc::default(),
+            mode: ModeKind::LongEdge,
+            use_width: true,
+            use_height: false,
+            no_upscale: true,
+            limit_size: false,
+            format: OutputFormat::Jpeg,
+            out_dir: None,
+            width,
+            height,
+            edge,
+            max_kb,
+            suffix,
+            percent,
+            quality,
+            exporting: 0,
+            _subscriptions: subs,
+        };
+        this.add_paths(initial, cx);
+        this
+    }
+
+    fn busy(&self) -> bool {
+        self.exporting > 0
+    }
+
+    fn current(&self) -> Option<&Photo> {
+        self.selected.and_then(|i| self.photos.get(i))
+    }
+
+    // ---- photos --------------------------------------------------------------
+
+    fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>, cx: &mut Context<Self>) {
+        let mut files = Vec::new();
+        for p in paths {
+            if p.is_dir() {
+                files.extend(resize::images_in_dir(&p).unwrap_or_default());
+            } else if resize::is_supported(&p) {
+                files.push(p);
+            }
+        }
+        for path in files {
+            if self.photos.iter().any(|ph| ph.path == path) {
+                continue;
+            }
+            self.photos.push(Photo {
+                path: path.clone(),
+                thumb_src: None,
+                thumb: None,
+                meta: None,
+                load_error: None,
+                edits: Edits::default(),
+                status: Status::Idle,
+            });
+            self.load_thumbnail(path, cx);
+        }
+        if self.selected.is_none() && !self.photos.is_empty() {
+            self.select(0, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_thumbnail(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let p = path.clone();
+            let result = cx
+                .background_spawn(async move {
+                    let bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    let (img, _) = resize::decode(&p).map_err(|e| e.to_string())?;
+                    let meta = Meta {
+                        width: img.width(),
+                        height: img.height(),
+                        bytes,
+                    };
+                    let small = img.thumbnail(THUMB_MAX, THUMB_MAX);
+                    Ok::<_, String>((to_render_image(&small), Arc::new(small), meta))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let Some(i) = this.photos.iter().position(|ph| ph.path == path) else {
+                    return;
+                };
+                match result {
+                    Ok((thumb, small, meta)) => {
+                        let photo = &mut this.photos[i];
+                        photo.thumb_src = Some(small);
+                        photo.meta = Some(meta);
+                        photo.thumb = Some(thumb);
+                        if !photo.edits.is_identity() {
+                            this.update_thumb(i);
+                        }
+                    }
+                    Err(e) => this.photos[i].load_error = Some(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Re-derive a thumbnail from its small source with the photo's edits.
+    fn update_thumb(&mut self, i: usize) {
+        let Some(photo) = self.photos.get_mut(i) else {
+            return;
+        };
+        if let Some(src) = &photo.thumb_src {
+            let new = to_render_image(&photo.edits.apply(src));
+            self.garbage.extend(photo.thumb.replace(new));
+        }
+    }
+
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.photos.len() || self.selected == Some(index) {
+            return;
+        }
+        self.finish_crop(cx);
+        self.selected = Some(index);
+        self.refresh_preview(false, cx);
+    }
+
+    fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.busy() || index >= self.photos.len() {
+            return;
+        }
+        self.crop_mode = false;
+        let photo = self.photos.remove(index);
+        self.garbage.extend(photo.thumb);
+        self.selected = match self.selected {
+            _ if self.photos.is_empty() => None,
+            Some(s) if s > index => Some(s - 1),
+            Some(s) => Some(s.min(self.photos.len() - 1)),
+            None => None,
+        };
+        self.refresh_preview(false, cx);
+    }
+
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.crop_mode = false;
+        self.garbage
+            .extend(self.photos.drain(..).filter_map(|p| p.thumb));
+        self.selected = None;
+        self.refresh_preview(false, cx);
+    }
+
+    fn on_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.selected.and_then(|i| i.checked_sub(1)) {
+            self.select(i, cx);
+        }
+    }
+
+    fn on_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.selected {
+            self.select(i + 1, cx);
+        }
+    }
+
+    fn on_remove(&mut self, _: &RemoveSelected, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.selected {
+            self.remove(i, cx);
+        }
+    }
+
+    /// Open a native picker; `apply` receives the chosen paths.
+    fn prompt(
+        &mut self,
+        directories: bool,
+        multiple: bool,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                this.update(cx, |this, cx| {
+                    apply(this, paths, cx);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    // ---- edits ---------------------------------------------------------------
+
+    /// Change the selected photo's edits, then refresh its thumbnail and preview.
+    fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Edits)) {
+        if self.busy() {
+            return;
+        }
+        let Some(i) = self.selected else { return };
+        change(&mut self.photos[i].edits);
+        self.update_thumb(i);
+        self.refresh_preview(false, cx);
+    }
+
+    fn on_rotate_left(&mut self, _: &RotateLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit(cx, Edits::rotate_ccw);
+    }
+
+    fn on_rotate_right(&mut self, _: &RotateRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit(cx, Edits::rotate_cw);
+    }
+
+    fn on_exit_crop(&mut self, _: &ExitCrop, _: &mut Window, cx: &mut Context<Self>) {
+        self.finish_crop(cx);
+    }
+
+    /// Full-resolution size of the selected photo after rotation.
+    fn oriented_dims(&self) -> Option<(f32, f32)> {
+        let photo = self.current()?;
+        let m = photo.meta.as_ref()?;
+        let (w, h) = photo.edits.oriented_dims(m.width, m.height);
+        // Image sides are far below f32's exact-integer limit.
+        #[allow(clippy::cast_precision_loss)]
+        Some((w as f32, h as f32))
+    }
+
+    fn toggle_crop(&mut self, cx: &mut Context<Self>) {
+        if self.crop_mode {
+            self.finish_crop(cx);
+        } else if self.selected.is_some() && !self.busy() {
+            self.crop_mode = true;
+            self.show_before = false;
+            cx.notify();
+        }
+    }
+
+    fn finish_crop(&mut self, cx: &mut Context<Self>) {
+        if !self.crop_mode {
+            return;
+        }
+        self.crop_mode = false;
+        self.drag = None;
+        if let Some(i) = self.selected {
+            let edits = &mut self.photos[i].edits;
+            if edits.crop.is_some_and(Crop::is_full) {
+                edits.crop = None;
+            }
+        }
+        self.refresh_preview(false, cx);
+    }
+
+    fn set_aspect(&mut self, aspect: Aspect, cx: &mut Context<Self>) {
+        self.aspect = aspect;
+        let Some((w, h)) = self.oriented_dims() else {
+            return;
+        };
+        if let Some(ratio) = aspect.ratio(w, h) {
+            // Largest centered crop with this ratio, in normalized units.
+            let k = ratio * h / w;
+            let (cw, ch) = if k >= 1.0 { (1.0, 1.0 / k) } else { (k, 1.0) };
+            let crop = Crop {
+                x: (1.0 - cw) / 2.0,
+                y: (1.0 - ch) / 2.0,
+                w: cw,
+                h: ch,
+            };
+            self.edit(cx, |e| e.crop = Some(crop));
+        }
+        cx.notify();
+    }
+
+    fn start_drag(&mut self, handle: Handle, start: Point<Pixels>, view: (f32, f32)) {
+        let rect = self
+            .current()
+            .and_then(|p| p.edits.crop)
+            .unwrap_or(Crop::FULL);
+        self.drag = Some(CropDrag {
+            handle,
+            start,
+            rect,
+            view,
+        });
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag else { return };
+        let Some(i) = self.selected else { return };
+        let dx = (event.position.x - drag.start.x).as_f32() / drag.view.0;
+        let dy = (event.position.y - drag.start.y).as_f32() / drag.view.1;
+        // Normalized width/height ratio that keeps the pixel aspect.
+        let k = self
+            .oriented_dims()
+            .and_then(|(w, h)| self.aspect.ratio(w, h).map(|r| r * h / w));
+        self.photos[i].edits.crop = Some(drag_crop(drag.rect, drag.handle, dx, dy, k));
+        cx.notify();
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.take().is_some()
+            && let Some(i) = self.selected
+        {
+            self.update_thumb(i);
+            self.refresh_preview(true, cx);
+        }
+    }
+
+    // ---- preview -------------------------------------------------------------
+
+    fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_preview(true, cx);
+        cx.notify();
+    }
+
+    /// Re-render the selected photo with the current settings and edits, in the
+    /// background. Stale results (older selection, settings or edits) are discarded.
+    fn refresh_preview(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        self.preview.generation += 1;
+        let generation = self.preview.generation;
+
+        let Some((path, edits)) = self.current().map(|p| (p.path.clone(), p.edits)) else {
+            self.garbage.extend(self.preview.after.take());
+            self.garbage.extend(self.preview.oriented.take());
+            self.garbage.extend(self.source.take().map(|s| s.before));
+            self.preview = Preview {
+                generation,
+                ..Preview::default()
+            };
+            cx.notify();
+            return;
+        };
+
+        if self.preview.path.as_ref() != Some(&path) {
+            // New photo: drop the old preview so the thumbnail shows while loading.
+            self.garbage.extend(self.preview.after.take());
+            self.garbage.extend(self.preview.oriented.take());
+            self.preview.before = None;
+            self.preview.info = None;
+            self.preview.path = Some(path.clone());
+        }
+        self.preview.error = None;
+        self.preview.busy = true;
+        cx.notify();
+
+        let cached = self.source.clone().filter(|s| s.path == path);
+        let settings = self.settings(cx);
+        cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
+                let stale = this
+                    .read_with(cx, |this, _| this.preview.generation != generation)
+                    .unwrap_or(true);
+                if stale {
+                    return;
+                }
+            }
+            let result = cx
+                .background_spawn(async move { render_preview(path, cached, &settings, &edits) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.preview.generation != generation {
+                    if let Ok(r) = result {
+                        this.garbage.extend([r.after, r.oriented]);
+                    }
+                    return;
+                }
+                this.preview.busy = false;
+                match result {
+                    Ok(r) => {
+                        if this
+                            .source
+                            .as_ref()
+                            .is_none_or(|s| !Arc::ptr_eq(&s.before, &r.source.before))
+                        {
+                            this.garbage.extend(this.source.take().map(|s| s.before));
+                        }
+                        this.preview.before = Some(r.source.before.clone());
+                        this.garbage.extend(this.preview.after.replace(r.after));
+                        this.garbage
+                            .extend(this.preview.oriented.replace(r.oriented));
+                        this.preview.info = Some(r.info);
+                        this.source = Some(r.source);
+                    }
+                    Err(e) => this.preview.error = Some(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ---- settings & export -----------------------------------------------------
+
+    fn read_u32(state: &Entity<InputState>, cx: &App) -> u32 {
+        state
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    fn slider_u32(state: &Entity<SliderState>, cx: &App) -> u32 {
+        // Slider values are whole numbers within 1..=200, so the cast is exact.
+        state.read(cx).value().end().round() as u32
+    }
+
+    fn settings(&self, cx: &App) -> Settings {
+        let (w, h) = (
+            Self::read_u32(&self.width, cx),
+            Self::read_u32(&self.height, cx),
+        );
+        let size = match self.mode {
+            ModeKind::Original => SizeMode::Original,
+            ModeKind::LongEdge => SizeMode::LongEdge(Self::read_u32(&self.edge, cx)),
+            ModeKind::Percent => SizeMode::Percent(Self::slider_u32(&self.percent, cx)),
+            ModeKind::Fit => SizeMode::Fit {
+                width: self.use_width.then_some(w),
+                height: self.use_height.then_some(h),
+            },
+            ModeKind::Crop => SizeMode::Crop {
+                width: w,
+                height: h,
+            },
+            ModeKind::Stretch => SizeMode::Stretch {
+                width: w,
+                height: h,
+            },
+        };
+        Settings {
+            size,
+            no_upscale: self.no_upscale,
+            format: self.format,
+            quality: u8::try_from(Self::slider_u32(&self.quality, cx).clamp(1, 100)).unwrap_or(85),
+            max_bytes: self
+                .limit_size
+                .then(|| u64::from(Self::read_u32(&self.max_kb, cx)) * 1024),
+            out_dir: self.out_dir.clone(),
+            suffix: self.suffix.read(cx).value().trim().to_owned(),
+        }
+    }
+
+    fn export(&mut self, indices: Vec<usize>, cx: &mut Context<Self>) {
+        if self.busy() || indices.is_empty() {
+            return;
+        }
+        self.finish_crop(cx);
+        let settings = Arc::new(self.settings(cx));
+        self.exporting = indices.len();
+        for i in indices {
+            let Some(photo) = self.photos.get_mut(i) else {
+                continue;
+            };
+            photo.status = Status::Exporting;
+            let (path, edits) = (photo.path.clone(), photo.edits);
+            let settings = Arc::clone(&settings);
+            // Each photo is processed on GPUI's background thread pool.
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_spawn(async move {
+                        resize::process(&path, &settings, &edits).map_err(|e| e.to_string())
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    if let Some(photo) = this.photos.get_mut(i) {
+                        photo.status = match result {
+                            Ok(o) => Status::Done(o),
+                            Err(e) => Status::Failed(e),
+                        };
+                    }
+                    this.exporting = this.exporting.saturating_sub(1);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    // ---- rendering -------------------------------------------------------------
+
+    fn checkbox(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        checked: bool,
+        cx: &mut Context<Self>,
+        set: fn(&mut Self, bool),
+    ) -> Checkbox {
+        Checkbox::new(id)
+            .label(label)
+            .checked(checked)
+            .disabled(self.busy())
+            .on_click(cx.listener(move |this, v: &bool, _, cx| {
+                set(this, *v);
+                this.settings_changed(cx);
+            }))
+    }
+
+    /// A segmented control whose active option is clearly highlighted.
+    fn segmented(
+        &self,
+        id: &'static str,
+        labels: &[&'static str],
+        active: usize,
+        disabled: bool,
+        cx: &mut Context<Self>,
+        on_select: fn(&mut Self, usize, &mut Context<Self>),
+    ) -> Div {
+        h_flex()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .children(labels.iter().enumerate().map(|(i, label)| {
+                let button = Button::new((id, i))
+                    .small()
+                    .label(*label)
+                    .disabled(disabled);
+                let button = if i == active {
+                    button.primary()
+                } else {
+                    button.ghost()
+                };
+                button.on_click(cx.listener(move |this, _, _, cx| on_select(this, i, cx)))
+            }))
+    }
+
+    fn tool(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        tooltip: &'static str,
+        cx: &mut Context<Self>,
+        on_click: fn(&mut Self, &mut Context<Self>),
+    ) -> Button {
+        Button::new(id)
+            .small()
+            .ghost()
+            .label(label)
+            .tooltip(tooltip)
+            .disabled(self.busy())
+            .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+    }
+
+    fn render_toolbar(&self, photo: &Photo, cx: &mut Context<Self>) -> Div {
+        let (muted, border) = (cx.theme().muted_foreground, cx.theme().border);
+        let bar = h_flex()
+            .px_4()
+            .py_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(border);
+
+        if self.crop_mode {
+            let aspect_labels: Vec<&'static str> = Aspect::ALL.iter().map(|(_, l)| *l).collect();
+            let aspect_index = Aspect::ALL
+                .iter()
+                .position(|(a, _)| *a == self.aspect)
+                .unwrap_or(0);
+            return bar
+                .child(div().text_sm().text_color(muted).child("Aspect"))
+                .child(self.segmented(
+                    "aspect",
+                    &aspect_labels,
+                    aspect_index,
+                    false,
+                    cx,
+                    |this, i, cx| {
+                        this.set_aspect(Aspect::ALL[i].0, cx);
+                    },
+                ))
+                .child(div().flex_1())
+                .child(self.tool(
+                    "crop-reset",
+                    "Reset crop",
+                    "Use the whole image",
+                    cx,
+                    |this, cx| {
+                        this.aspect = Aspect::Free;
+                        this.edit(cx, |e| e.crop = None);
+                    },
+                ))
+                .child(
+                    Button::new("crop-done")
+                        .small()
+                        .primary()
+                        .label("Done")
+                        .tooltip("Apply crop (Enter)")
+                        .on_click(cx.listener(|this, _, _, cx| this.finish_crop(cx))),
+                );
+        }
+
+        let name: SharedString = photo
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+            .into();
+        let original: SharedString = match &photo.meta {
+            Some(m) => format!("{}×{} · {}", m.width, m.height, human_size(m.bytes)).into(),
+            None => "".into(),
+        };
+        let edited = !photo.edits.is_identity();
+        let before_after = self.segmented(
+            "before-after",
+            &["Before", "After"],
+            usize::from(!self.show_before),
+            false,
+            cx,
+            |this, i, cx| {
+                this.show_before = i == 0;
+                cx.notify();
+            },
+        );
+
+        bar.child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
+                .child(name),
+        )
+        .child(div().text_sm().text_color(muted).truncate().child(original))
+        .child(div().flex_1())
+        .when(self.preview.busy, |el| el.child(Spinner::new().small()))
+        .child(self.tool("rot-l", "↺", "Rotate left (⌘[)", cx, |this, cx| {
+            this.edit(cx, Edits::rotate_ccw)
+        }))
+        .child(
+            self.tool("rot-r", "↻", "Rotate right (⌘])", cx, |this, cx| {
+                this.edit(cx, Edits::rotate_cw)
+            }),
+        )
+        .child(
+            self.tool("flip-h", "⇆", "Flip horizontally", cx, |this, cx| {
+                this.edit(cx, Edits::flip_horizontal)
+            }),
+        )
+        .child(self.tool("flip-v", "⇅", "Flip vertically", cx, |this, cx| {
+            this.edit(cx, Edits::flip_vertical)
+        }))
+        .child(self.tool(
+            "crop",
+            "Crop",
+            "Crop by dragging the edges",
+            cx,
+            Self::toggle_crop,
+        ))
+        .when(edited, |el| {
+            el.child(self.tool(
+                "reset",
+                "Reset",
+                "Undo all edits on this photo",
+                cx,
+                |this, cx| {
+                    this.edit(cx, |e| *e = Edits::default());
+                },
+            ))
+            .child(self.tool(
+                "sync",
+                "Apply to all",
+                "Copy these edits to every photo",
+                cx,
+                |this, cx| {
+                    let Some(edits) = this.current().map(|p| p.edits) else {
+                        return;
+                    };
+                    for i in 0..this.photos.len() {
+                        this.photos[i].edits = edits;
+                        this.update_thumb(i);
+                    }
+                    cx.notify();
+                },
+            ))
+        })
+        .child(div().w(px(8.)))
+        .child(before_after)
+    }
+
+    /// The crop tool: the uncropped image with a draggable frame.
+    fn render_crop_canvas(
+        &self,
+        photo: &Photo,
+        canvas_bg: Hsla,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let cell = self.canvas_bounds.clone();
+        let measure = canvas(
+            move |bounds, window, _| {
+                if cell.get() != Some(bounds) {
+                    cell.set(Some(bounds));
+                    window.refresh(); // lay the image out again with the real size
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let root = div()
+            .id("crop-canvas")
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .bg(canvas_bg)
+            .child(measure);
+
+        let (Some(bounds), Some(image), Some((w, h))) = (
+            self.canvas_bounds.get(),
+            self.preview.oriented.clone(),
+            self.oriented_dims(),
+        ) else {
+            return root
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Spinner::new());
+        };
+
+        // Fit the image in the canvas ("contain").
+        let (aw, ah) = (
+            (bounds.size.width.as_f32() - 2.0 * CROP_PAD).max(10.0),
+            (bounds.size.height.as_f32() - 2.0 * CROP_PAD).max(10.0),
+        );
+        let scale = (aw / w).min(ah / h);
+        let (iw, ih) = (w * scale, h * scale);
+        let (left, top) = (CROP_PAD + (aw - iw) / 2.0, CROP_PAD + (ah - ih) / 2.0);
+
+        let c = photo.edits.crop.unwrap_or(Crop::FULL);
+        let (fx, fy, fw, fh) = (left + c.x * iw, top + c.y * ih, c.w * iw, c.h * ih);
+        let shade = hsla(0., 0., 0., 0.6);
+        let rect = |x: f32, y: f32, w: f32, h: f32| {
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(w.max(0.)))
+                .h(px(h.max(0.)))
+        };
+        let line = hsla(0., 0., 1., 0.35);
+
+        let mut frame = rect(fx, fy, fw, fh)
+            .id("crop-frame")
+            .border_1()
+            .border_color(white())
+            .cursor(Handle::Move.cursor())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.start_drag(Handle::Move, e.position, (iw, ih));
+                    cx.stop_propagation();
+                }),
+            );
+        // Rule-of-thirds guides.
+        for t in [1.0 / 3.0, 2.0 / 3.0] {
+            frame = frame
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(t))
+                        .w(px(1.))
+                        .bg(line),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(relative(t))
+                        .h(px(1.))
+                        .bg(line),
+                );
+        }
+
+        // With a fixed aspect ratio only the corners resize.
+        let locked = self.aspect.ratio(w, h).is_some();
+        let handles = [
+            Handle::NW,
+            Handle::N,
+            Handle::NE,
+            Handle::E,
+            Handle::SE,
+            Handle::S,
+            Handle::SW,
+            Handle::W,
+        ]
+        .into_iter()
+        .filter(|h| !locked || h.is_corner())
+        .map(|handle| {
+            let (ax, ay) = handle.anchor();
+            let size = 14.0;
+            rect(
+                fx + ax * fw - size / 2.0,
+                fy + ay * fh - size / 2.0,
+                size,
+                size,
+            )
+            .id(("handle", handle as usize))
+            .rounded_sm()
+            .bg(white())
+            .border_1()
+            .border_color(black().opacity(0.5))
+            .cursor(handle.cursor())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.start_drag(handle, e.position, (iw, ih));
+                    cx.stop_propagation();
+                }),
+            )
+        })
+        .collect::<Vec<_>>();
+
+        root.child(
+            img(image)
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(iw))
+                .h(px(ih)),
+        )
+        // Darken everything outside the crop.
+        .child(rect(left, top, iw, fy - top).bg(shade))
+        .child(rect(left, fy + fh, iw, top + ih - (fy + fh)).bg(shade))
+        .child(rect(left, fy, fx - left, fh).bg(shade))
+        .child(rect(fx + fw, fy, left + iw - (fx + fw), fh).bg(shade))
+        .child(frame)
+        .children(handles)
+    }
+
+    fn render_preview(&self, cx: &mut Context<Self>) -> AnyElement {
+        let canvas_bg = hsla(0., 0., 0.08, 1.);
+        let theme = cx.theme();
+        let (muted, border, warn, ok, err) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.warning,
+            theme.success,
+            theme.danger,
+        );
+
+        let Some(photo) = self.current() else {
+            return v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .bg(canvas_bg)
+                .child(
+                    div()
+                        .text_xl()
+                        .text_color(muted)
+                        .child("Drop photos or folders here"),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("empty-files")
+                                .label("Add photos…")
+                                .primary()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.prompt(false, true, cx, Self::add_paths)
+                                })),
+                        )
+                        .child(
+                            Button::new("empty-folder")
+                                .label("Add folder…")
+                                .outline()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.prompt(true, true, cx, Self::add_paths)
+                                })),
+                        ),
+                )
+                .into_any_element();
+        };
+
+        let toolbar = self.render_toolbar(photo, cx);
+
+        let canvas: AnyElement = if self.crop_mode {
+            self.render_crop_canvas(photo, canvas_bg, cx)
+                .into_any_element()
+        } else {
+            // Before/after, falling back to the thumbnail while loading.
+            let shown = if self.show_before {
+                self.preview.before.clone()
+            } else {
+                self.preview.after.clone()
+            }
+            .or_else(|| photo.thumb.clone());
+            div()
+                .flex_1()
+                .min_h_0()
+                .p_6()
+                .bg(canvas_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .map(|el| match shown {
+                    Some(image) => el.child(img(image).size_full().object_fit(ObjectFit::Contain)),
+                    None => el.child(Spinner::new()),
+                })
+                .into_any_element()
+        };
+
+        let info: AnyElement = match (&self.preview.error, &self.preview.info) {
+            (Some(e), _) => div()
+                .text_color(err)
+                .child(format!("Can't preview: {e}"))
+                .into_any_element(),
+            (None, Some(info)) => {
+                let saving = photo.meta.as_ref().filter(|m| m.bytes > 0).map(|m| {
+                    // Precision loss is irrelevant for a percentage label.
+                    #[allow(clippy::cast_precision_loss)]
+                    let pct = 100.0 - info.bytes as f64 / m.bytes as f64 * 100.0;
+                    if pct >= 0.0 {
+                        format!(" · {pct:.0}% smaller")
+                    } else {
+                        format!(" · {:.0}% larger", -pct)
+                    }
+                });
+                h_flex()
+                    .gap_2()
+                    .child(div().text_color(muted).child("Export →"))
+                    .child(format!(
+                        "{}×{} · {} · {}{}",
+                        info.width,
+                        info.height,
+                        resize::format_name(info.format),
+                        human_size(info.bytes),
+                        saving.unwrap_or_default()
+                    ))
+                    .when(info.over_limit, |el| {
+                        el.child(div().text_color(warn).child("(can't reach size limit)"))
+                    })
+                    .into_any_element()
+            }
+            (None, None) => div()
+                .text_color(muted)
+                .child("Rendering preview…")
+                .into_any_element(),
+        };
+
+        let status: Option<AnyElement> = match &photo.status {
+            Status::Done(o) => {
+                let path = o.output.clone();
+                Some(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_color(if o.over_limit { warn } else { ok })
+                                .child(format!(
+                                    "✓ Exported {}×{} · {}",
+                                    o.width,
+                                    o.height,
+                                    human_size(o.bytes)
+                                )),
+                        )
+                        .child(
+                            Button::new("reveal")
+                                .xsmall()
+                                .ghost()
+                                .label("Show in Finder")
+                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                        )
+                        .into_any_element(),
+                )
+            }
+            Status::Failed(e) => Some(
+                div()
+                    .text_color(err)
+                    .child(format!("Export failed: {e}"))
+                    .into_any_element(),
+            ),
+            _ => None,
+        };
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(toolbar)
+            .child(canvas)
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_2()
+                    .gap_4()
+                    .text_sm()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(info)
+                    .child(div().flex_1())
+                    .children(status),
+            )
+            .into_any_element()
+    }
+
+    fn render_filmstrip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, border, ring, ok, err) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.primary,
+            theme.success,
+            theme.danger,
+        );
+        let busy = self.busy();
+        let n = self.photos.len();
+
+        let header = h_flex()
+            .px_3()
+            .py_1()
+            .gap_2()
+            .text_sm()
+            .child(
+                div()
+                    .text_color(muted)
+                    .child(format!("{n} photo{}", if n == 1 { "" } else { "s" })),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("add-files")
+                    .xsmall()
+                    .ghost()
+                    .label("+ Photos")
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.prompt(false, true, cx, Self::add_paths)),
+                    ),
+            )
+            .child(
+                Button::new("add-folder")
+                    .xsmall()
+                    .ghost()
+                    .label("+ Folder")
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.prompt(true, true, cx, Self::add_paths)),
+                    ),
+            )
+            .child(
+                Button::new("remove")
+                    .xsmall()
+                    .ghost()
+                    .label("Remove")
+                    .disabled(busy || self.selected.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(i) = this.selected {
+                            this.remove(i, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("clear")
+                    .xsmall()
+                    .ghost()
+                    .label("Clear all")
+                    .disabled(busy || n == 0)
+                    .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
+            );
+
+        let thumbs = self.photos.iter().enumerate().map(|(i, photo)| {
+            let selected = self.selected == Some(i);
+            let badge = match &photo.status {
+                Status::Done(_) => Some(ok),
+                Status::Failed(_) => Some(err),
+                _ if photo.load_error.is_some() => Some(err),
+                _ => None,
+            };
+            div()
+                .id(("thumb", i))
+                .relative()
+                .flex_shrink_0()
+                .size(px(92.))
+                .p(px(3.))
+                .rounded_md()
+                .border_2()
+                .border_color(if selected { ring } else { transparent_black() })
+                .cursor_pointer()
+                .child(
+                    div()
+                        .size_full()
+                        .rounded_sm()
+                        .overflow_hidden()
+                        .bg(hsla(0., 0., 0.05, 1.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .map(|el| match &photo.thumb {
+                            Some(t) => {
+                                el.child(img(t.clone()).size_full().object_fit(ObjectFit::Contain))
+                            }
+                            None if photo.load_error.is_some() => {
+                                el.child(div().text_xs().text_color(err).child("unreadable"))
+                            }
+                            None => el.child(Spinner::new().small()),
+                        }),
+                )
+                .when(matches!(photo.status, Status::Exporting), |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_1()
+                            .right_1()
+                            .child(Spinner::new().xsmall()),
+                    )
+                })
+                .when_some(badge, |el, color| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(7.))
+                            .right(px(7.))
+                            .size(px(10.))
+                            .rounded_full()
+                            .bg(color),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.select(i, cx);
+                    cx.notify();
+                }))
+        });
+
+        v_flex()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(border)
+            .child(header)
+            .child(
+                h_flex()
+                    .id("filmstrip")
+                    .px_2()
+                    .pb_2()
+                    .gap_1()
+                    .overflow_x_scroll()
+                    .children(thumbs),
+            )
+    }
+
+    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.busy();
+        let theme = cx.theme();
+        let (muted, border) = (theme.muted_foreground, theme.border);
+        let section = |title: &'static str| {
+            div()
+                .pt_2()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(muted)
+                .child(title.to_uppercase())
+        };
+        let caption = |text: SharedString| div().text_xs().text_color(muted).child(text);
+        let num = |state: &Entity<InputState>, unit: &'static str, enabled: bool| {
+            div().w(px(130.)).child(
+                NumberInput::new(state)
+                    .small()
+                    .suffix(unit)
+                    .disabled(busy || !enabled),
+            )
+        };
+        let slider = |state: &Entity<SliderState>| {
+            div()
+                .h(px(20.))
+                .flex_none()
+                .child(Slider::new(state).disabled(busy))
+        };
+
+        let mode_index = ModeKind::ALL.iter().position(|(m, _)| *m == self.mode);
+        let modes = RadioGroup::vertical("mode")
+            .children(
+                ModeKind::ALL
+                    .iter()
+                    .map(|(_, label)| Radio::new(*label).label(*label)),
+            )
+            .selected_index(mode_index)
+            .disabled(busy)
+            .on_click(cx.listener(|this, i: &usize, _, cx| {
+                if let Some((m, _)) = ModeKind::ALL.get(*i) {
+                    this.mode = *m;
+                    this.settings_changed(cx);
+                }
+            }));
+
+        let size_controls = match self.mode {
+            ModeKind::Fit => v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(
+                            self.checkbox("use-w", "Max width", self.use_width, cx, |s, v| {
+                                s.use_width = v
+                            }),
+                        )
+                        .child(num(&self.width, "px", self.use_width)),
+                )
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(
+                            self.checkbox("use-h", "Max height", self.use_height, cx, |s, v| {
+                                s.use_height = v
+                            }),
+                        )
+                        .child(num(&self.height, "px", self.use_height)),
+                ),
+            ModeKind::LongEdge => h_flex()
+                .justify_between()
+                .child(div().text_sm().child("Long edge"))
+                .child(num(&self.edge, "px", true)),
+            ModeKind::Percent => v_flex()
+                .gap_2()
+                .child(caption(
+                    format!("Scale to {}%", Self::slider_u32(&self.percent, cx)).into(),
+                ))
+                .child(slider(&self.percent)),
+            ModeKind::Crop | ModeKind::Stretch => h_flex()
+                .gap_2()
+                .child(num(&self.width, "px", true))
+                .child("×")
+                .child(num(&self.height, "px", true)),
+            ModeKind::Original => v_flex(),
+        };
+
+        let format_labels: Vec<&'static str> =
+            OutputFormat::ALL.iter().map(|f| f.short_label()).collect();
+        let format_index = OutputFormat::ALL
+            .iter()
+            .position(|f| *f == self.format)
+            .unwrap_or(0);
+        let formats = self.segmented(
+            "format",
+            &format_labels,
+            format_index,
+            busy,
+            cx,
+            |this, i, cx| {
+                this.format = OutputFormat::ALL[i];
+                this.settings_changed(cx);
+            },
+        );
+
+        let out_label: SharedString = match &self.out_dir {
+            Some(d) => d.display().to_string().into(),
+            None => "A “resized” folder next to each photo".into(),
+        };
+
+        let body = v_flex()
+            .id("settings")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .gap_3()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Export settings"),
+            )
+            .child(section("Image sizing"))
+            .child(modes)
+            .child(size_controls)
+            .when(self.mode != ModeKind::Original, |el| {
+                el.child(
+                    self.checkbox("no-up", "Don't enlarge", self.no_upscale, cx, |s, v| {
+                        s.no_upscale = v
+                    }),
+                )
+            })
+            .child(div().h(px(1.)).bg(border))
+            .child(section("File settings"))
+            .child(formats)
+            .child(caption(
+                format!("JPEG quality: {}", Self::slider_u32(&self.quality, cx)).into(),
+            ))
+            .child(slider(&self.quality))
+            .when(self.format == OutputFormat::WebP, |el| {
+                el.child(caption("WebP is saved lossless".into()))
+            })
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(self.checkbox(
+                        "limit",
+                        "Limit file size",
+                        self.limit_size,
+                        cx,
+                        |s, v| s.limit_size = v,
+                    ))
+                    .child(num(&self.max_kb, "KB", self.limit_size)),
+            )
+            .child(div().h(px(1.)).bg(border))
+            .child(section("File naming"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().text_sm().child("Suffix"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.suffix).small().disabled(busy)),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(border))
+            .child(section("Export location"))
+            .child(caption(out_label))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("out-dir")
+                            .small()
+                            .outline()
+                            .label("Choose folder…")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.prompt(true, false, cx, |this, mut p, _| {
+                                    this.out_dir = p.pop()
+                                });
+                            })),
+                    )
+                    .when(self.out_dir.is_some(), |el| {
+                        el.child(
+                            Button::new("out-reset")
+                                .small()
+                                .ghost()
+                                .label("Reset")
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.out_dir = None;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+
+        let n = self.photos.len();
+        let done = self
+            .photos
+            .iter()
+            .filter(|p| matches!(p.status, Status::Done(_)))
+            .count();
+        let failed = self
+            .photos
+            .iter()
+            .filter(|p| matches!(p.status, Status::Failed(_)))
+            .count();
+        let summary: SharedString = if busy {
+            format!("Exporting… {} left", self.exporting).into()
+        } else if done + failed > 0 {
+            format!(
+                "{done} exported{}",
+                if failed > 0 {
+                    format!(", {failed} failed")
+                } else {
+                    String::new()
+                }
+            )
+            .into()
+        } else {
+            "".into()
+        };
+
+        let footer = v_flex()
+            .p_4()
+            .gap_2()
+            .border_t_1()
+            .border_color(border)
+            .when(!summary.is_empty(), |el| el.child(caption(summary)))
+            .child(
+                Button::new("export-one")
+                    .outline()
+                    .label("Export selected")
+                    .disabled(busy || self.selected.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(i) = this.selected {
+                            this.export(vec![i], cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("export-all")
+                    .primary()
+                    .label(format!("Export all ({n})"))
+                    .loading(busy)
+                    .disabled(busy || n == 0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let all = (0..this.photos.len()).collect();
+                        this.export(all, cx);
+                    })),
+            );
+
+        v_flex()
+            .w(px(340.))
+            .h_full()
+            .flex_shrink_0()
+            .border_l_1()
+            .border_color(border)
+            .child(body)
+            .child(footer)
+    }
+}
+
+impl Render for Zipix {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for image in self.garbage.drain(..) {
+            // Freeing a texture that was never uploaded is harmless.
+            window.drop_image(image).ok();
+        }
+        let theme = cx.theme();
+        let (bg, fg, drop_bg) = (
+            theme.background,
+            theme.foreground,
+            theme.primary.opacity(0.08),
+        );
+        h_flex()
+            .id("root")
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::on_prev))
+            .on_action(cx.listener(Self::on_next))
+            .on_action(cx.listener(Self::on_remove))
+            .on_action(cx.listener(Self::on_rotate_left))
+            .on_action(cx.listener(Self::on_rotate_right))
+            .on_action(cx.listener(Self::on_exit_crop))
+            // Crop drags are tracked on the whole window so they continue off the image.
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .child(
+                v_flex()
+                    .id("main")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_bg))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        if !this.busy() {
+                            this.add_paths(paths.paths().iter().cloned(), cx);
+                        }
+                    }))
+                    .child(self.render_preview(cx))
+                    .when(!self.photos.is_empty(), |el| {
+                        el.child(self.render_filmstrip(cx))
+                    }),
+            )
+            .child(self.render_settings(cx))
+    }
+}
+
+/// Move or resize a crop by a mouse delta (`dx`, `dy` as fractions of the image).
+/// `k` is the locked width/height ratio in normalized units, if any.
+fn drag_crop(r: Crop, handle: Handle, dx: f32, dy: f32, k: Option<f32>) -> Crop {
+    if handle == Handle::Move {
+        return Crop {
+            x: (r.x + dx).clamp(0.0, 1.0 - r.w),
+            y: (r.y + dy).clamp(0.0, 1.0 - r.h),
+            ..r
+        };
+    }
+    let (mut l, mut t, mut rt, mut b) = (r.x, r.y, r.x + r.w, r.y + r.h);
+    let (west, east) = (
+        matches!(handle, Handle::W | Handle::NW | Handle::SW),
+        matches!(handle, Handle::E | Handle::NE | Handle::SE),
+    );
+    let (north, south) = (
+        matches!(handle, Handle::N | Handle::NW | Handle::NE),
+        matches!(handle, Handle::S | Handle::SW | Handle::SE),
+    );
+    if west {
+        l = (l + dx).clamp(0.0, rt - MIN_CROP);
+    }
+    if east {
+        rt = (rt + dx).clamp(l + MIN_CROP, 1.0);
+    }
+    if north {
+        t = (t + dy).clamp(0.0, b - MIN_CROP);
+    }
+    if south {
+        b = (b + dy).clamp(t + MIN_CROP, 1.0);
+    }
+    if let Some(k) = k.filter(|_| handle.is_corner()) {
+        // Height follows width; the opposite corner stays put.
+        let max_h = if north { b } else { 1.0 - t };
+        let mut h = (rt - l) / k;
+        if h > max_h {
+            h = max_h;
+            let w = h * k;
+            if west { l = rt - w } else { rt = l + w }
+        }
+        if north { t = b - h } else { b = t + h }
+    }
+    Crop {
+        x: l,
+        y: t,
+        w: rt - l,
+        h: b - t,
+    }
+}
+
+/// Decode (or reuse) the source and render the export preview at screen size.
+fn render_preview(
+    path: PathBuf,
+    cached: Option<Source>,
+    settings: &Settings,
+    edits: &Edits,
+) -> Result<Rendered, String> {
+    let source = match cached {
+        Some(s) => s,
+        None => {
+            let (image, format) = resize::decode(&path).map_err(|e| e.to_string())?;
+            let display = fit(&image, PREVIEW_MAX);
+            let before = to_render_image(&display);
+            Source {
+                path,
+                image: Arc::new(image),
+                display: Arc::new(display),
+                format,
+                before,
+            }
+        }
+    };
+    let rendered =
+        resize::render(&source.image, source.format, settings, edits).map_err(|e| e.to_string())?;
+    // For lossy output, show the re-decoded file so compression artifacts are visible.
+    let shown = if rendered.format == ImageFormat::Jpeg {
+        image::load_from_memory(&rendered.data).map_err(|e| e.to_string())?
+    } else {
+        rendered.image.clone()
+    };
+    let info = PreviewInfo {
+        width: rendered.image.width(),
+        height: rendered.image.height(),
+        bytes: rendered.data.len() as u64,
+        format: rendered.format,
+        over_limit: rendered.over_limit,
+    };
+    let after = to_render_image(&fit(&shown, PREVIEW_MAX));
+    let oriented = to_render_image(&edits.orient(&source.display));
+    Ok(Rendered {
+        source,
+        after,
+        oriented,
+        info,
+    })
+}
+
+/// Downscale to fit in `max`×`max`, never upscaling.
+fn fit(img: &DynamicImage, max: u32) -> DynamicImage {
+    if img.width().max(img.height()) <= max {
+        img.clone()
+    } else {
+        img.resize(max, max, image::imageops::FilterType::Triangle)
+    }
+}
+
+fn to_render_image(img: &DynamicImage) -> Arc<RenderImage> {
+    let mut buf = img.to_rgba8();
+    for px in buf.pixels_mut() {
+        px.0.swap(0, 2); // GPUI textures are BGRA.
+    }
+    Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
+}
+
+fn human_size(bytes: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let b = bytes as f64;
+    if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else {
+        format!("{:.0} KB", b / 1024.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Crop, Handle, MIN_CROP, drag_crop};
+
+    const R: Crop = Crop {
+        x: 0.2,
+        y: 0.2,
+        w: 0.4,
+        h: 0.4,
+    };
+
+    #[test]
+    fn move_stays_inside_image() {
+        let c = drag_crop(R, Handle::Move, 0.9, -0.9, None);
+        assert!((c.x - 0.6).abs() < 1e-6 && c.y.abs() < 1e-6 && (c.w - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn edge_drag_resizes_one_side_with_minimum() {
+        let c = drag_crop(R, Handle::E, 0.1, 0.5, None);
+        assert!((c.w - 0.5).abs() < 1e-6 && (c.h - 0.4).abs() < 1e-6);
+        let c = drag_crop(R, Handle::W, 0.9, 0.0, None);
+        assert!((c.w - MIN_CROP).abs() < 1e-6);
+    }
+
+    #[test]
+    fn locked_corner_keeps_ratio_and_opposite_corner() {
+        let c = drag_crop(R, Handle::NW, -0.1, 0.0, Some(2.0));
+        assert!((c.w / c.h - 2.0).abs() < 1e-5);
+        assert!((c.x + c.w - 0.6).abs() < 1e-6 && (c.y + c.h - 0.6).abs() < 1e-6);
+        // Growing past the top edge is capped and the width follows.
+        let c = drag_crop(R, Handle::NE, 0.4, 0.0, Some(0.5));
+        assert!(c.y >= 0.0 && (c.w / c.h - 0.5).abs() < 1e-5);
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "zipix"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui-kit = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "rayon"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Image decoding/resizing is very slow unoptimized; optimize dependencies even in dev.
+[profile.dev.package."*"]
+debug = false
+opt-level = 3
