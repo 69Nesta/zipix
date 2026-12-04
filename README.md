@@ -34,8 +34,9 @@
     with an option to never enlarge
   - format: JPEG, PNG, WebP (lossless), GIF, BMP, or keep the original format
   - JPEG quality, and an optional **maximum file size** (zipix lowers quality, then size, until it fits)
-  - file name suffix, and an output folder (by default a `resized` folder next to each photo)
-- **Fast batch export** on all CPU cores, then **Show in Finder**.
+  - file name suffix
+- **Fast batch export** on all CPU cores: zipix asks where to save, starting in the photo's own
+  folder, then offers **Show in Finder**.
 - **Finder "Open With"**: right-click images in Finder and choose zipix. It never becomes your default app.
 
 | Crop & straighten | Batch export |
@@ -67,7 +68,7 @@ make run ARGS="~/Pictures/trip"   # open photos or folders right away
 1. Add photos: drop them on the window, use **+ Photos / + Folder**, or Finder's **Open With → zipix**.
 2. Pick a photo in the filmstrip, then rotate, flip, **Crop** and straighten it if needed.
 3. Pick a preset on the right, or **Customize…** the settings; the preview and the size readout update live.
-4. Click **Export selected** or **Export all**.
+4. Click **Export selected** or **Export all**, then pick the folder to export to (it opens in the photo's folder).
 
 ### Keyboard shortcuts
 
@@ -95,6 +96,7 @@ make screenshots  # retake the README screenshots (macOS, screen unlocked)
 | `src/resize.rs` | Decoding, edits (rotate / flip / straighten / crop), resizing and encoding. No UI. |
 | `src/preset.rs` | Built-in presets, and saving the user's own. |
 | `src/app.rs` | The window: preview, crop tool, filmstrip, export settings. |
+| `src/picker.rs` | The export folder picker (opens in the photo's folder). |
 | `src/main.rs` | App startup and Finder "Open With" handling. |
 | `examples/icon.rs` | Draws the app icon in code. |
 | `examples/demo_photos.rs` | Generates the demo landscapes used in the screenshots. |

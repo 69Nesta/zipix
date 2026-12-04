@@ -17,6 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use image::{DynamicImage, ImageFormat};
 
+use crate::picker;
 use crate::preset::{self, Preset, Values};
 use crate::resize::{self, Crop, Edits, MAX_ANGLE, OutputFormat, Settings, SizeMode};
 
@@ -266,7 +267,6 @@ pub struct Zipix {
     no_upscale: bool,
     limit_size: bool,
     format: OutputFormat,
-    out_dir: Option<PathBuf>,
     width: Entity<InputState>,
     height: Entity<InputState>,
     edge: Entity<InputState>,
@@ -381,7 +381,6 @@ impl Zipix {
             no_upscale: true,
             limit_size: false,
             format: OutputFormat::SameAsInput,
-            out_dir: None,
             width,
             height,
             edge,
@@ -443,7 +442,8 @@ impl Zipix {
                     self.apply_preset(web, window, cx);
                 }
                 self.select(4, cx);
-                self.export((0..self.photos.len()).collect(), cx);
+                let dir = self.photos[0].path.with_file_name("resized");
+                self.export((0..self.photos.len()).collect(), dir, cx);
             }
             _ => {}
         }
@@ -954,7 +954,8 @@ impl Zipix {
             max_bytes: self
                 .limit_size
                 .then(|| u64::from(Self::read_u32(&self.max_kb, cx)) * 1024),
-            out_dir: self.out_dir.clone(),
+            // Chosen when exporting.
+            out_dir: None,
             suffix: self.suffix.read(cx).value().trim().to_owned(),
         }
     }
@@ -1079,12 +1080,35 @@ impl Zipix {
             .map(|e| format!("Couldn't save presets: {e}"));
     }
 
-    fn export(&mut self, indices: Vec<usize>, cx: &mut Context<Self>) {
+    /// Ask where to export, starting in the selected photo's folder, then export there.
+    fn ask_export(&mut self, indices: Vec<usize>, cx: &mut Context<Self>) {
+        if self.busy() || indices.is_empty() {
+            return;
+        }
+        let photo = self
+            .selected
+            .filter(|i| indices.contains(i))
+            .unwrap_or(indices[0]);
+        let start = self.photos.get(photo).and_then(|p| p.path.parent());
+        let folder = picker::pick_folder(start, "Export Here", cx);
+        cx.spawn(async move |this, cx| {
+            if let Some(dir) = folder.await {
+                this.update(cx, |this, cx| this.export(indices, dir, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn export(&mut self, indices: Vec<usize>, out_dir: PathBuf, cx: &mut Context<Self>) {
         if self.busy() || indices.is_empty() {
             return;
         }
         self.finish_crop(cx);
-        let settings = Arc::new(self.settings(cx));
+        let settings = Arc::new(Settings {
+            out_dir: Some(out_dir),
+            ..self.settings(cx)
+        });
         self.exporting = indices.len();
         for i in indices {
             let Some(photo) = self.photos.get_mut(i) else {
@@ -2056,11 +2080,6 @@ impl Zipix {
             },
         );
 
-        let out_label: SharedString = match &self.out_dir {
-            Some(d) => d.display().to_string().into(),
-            None => "A “resized” folder next to each photo".into(),
-        };
-
         let details = v_flex()
             .gap_3()
             .child(div().h(px(1.)).bg(border))
@@ -2124,39 +2143,7 @@ impl Zipix {
             )
             .child(section("Presets"))
             .child(presets)
-            .when(show_details, |el| el.child(details))
-            .child(div().h(px(1.)).bg(border))
-            .child(section("Export location"))
-            .child(caption(out_label))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("out-dir")
-                            .small()
-                            .outline()
-                            .label("Choose folder…")
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.prompt(true, false, cx, |this, mut p, _| {
-                                    this.out_dir = p.pop()
-                                });
-                            })),
-                    )
-                    .when(self.out_dir.is_some(), |el| {
-                        el.child(
-                            Button::new("out-reset")
-                                .small()
-                                .ghost()
-                                .label("Reset")
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.out_dir = None;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            );
+            .when(show_details, |el| el.child(details));
 
         let n = self.photos.len();
         let done = self
@@ -2198,7 +2185,7 @@ impl Zipix {
                     .disabled(busy || self.selected.is_none())
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(i) = this.selected {
-                            this.export(vec![i], cx);
+                            this.ask_export(vec![i], cx);
                         }
                     })),
             )
@@ -2210,7 +2197,7 @@ impl Zipix {
                     .disabled(busy || n == 0)
                     .on_click(cx.listener(|this, _, _, cx| {
                         let all = (0..this.photos.len()).collect();
-                        this.export(all, cx);
+                        this.ask_export(all, cx);
                     })),
             );
 

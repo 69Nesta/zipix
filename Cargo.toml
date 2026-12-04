@@ -12,6 +12,14 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# The export folder picker, which GPUI can't open in a given folder (src/picker.rs).
+# Same versions GPUI already uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSWindow", "block2"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSString", "NSURL"] }
+
 [features]
 # Lets scripts/screenshots.sh open the window in a given state (ZIPIX_SCREENSHOT=...).
 screenshots = []
