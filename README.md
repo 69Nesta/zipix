@@ -15,7 +15,7 @@
 
 - **Live export preview**: the large preview shows exactly what will be written, with the real
   crop, size and JPEG compression. Below it you get the output size, format, file size and the
-  savings (e.g. *2048×1365 · JPEG · 171 KB · 88% smaller*). Toggle **Before / After** to compare.
+  savings (e.g. *2048×1365 · JPEG · 148 KB · 89% smaller*). Toggle **Before / After** to compare.
 - **Filmstrip**: drag photos or whole folders onto the window, or use **+ Photos / + Folder**.
   Thumbnails show your edits and a green or red dot once exported.
 - **Per-photo edits**:
@@ -53,6 +53,8 @@ cd zipix
 make install        # macOS: builds zipix.app and copies it to /Applications
 ```
 
+To update later: `make update` pulls the latest version from GitHub and reinstalls.
+
 Or just run it from the source folder:
 
 ```sh
@@ -85,6 +87,7 @@ make test      # unit tests
 make check     # fmt-check + clippy (warnings as errors) + tests
 make bundle    # build target/release/zipix.app with its icon
 make icon      # redraw the icon (assets/icon.png + assets/zipix.ico)
+make screenshots  # retake the README screenshots (macOS, screen unlocked)
 ```
 
 | Path | What it is |
@@ -94,6 +97,8 @@ make icon      # redraw the icon (assets/icon.png + assets/zipix.ico)
 | `src/app.rs` | The window: preview, crop tool, filmstrip, export settings. |
 | `src/main.rs` | App startup and Finder "Open With" handling. |
 | `examples/icon.rs` | Draws the app icon in code. |
+| `examples/demo_photos.rs` | Generates the demo landscapes used in the screenshots. |
+| `scripts/screenshots.sh` | Opens zipix in each screenshot state and captures its window. |
 | `scripts/bundle-macos.sh` | Packages `zipix.app` and registers it with Finder. |
 | `build.rs` | Embeds the icon in the Windows `.exe`. |
 
@@ -102,7 +107,7 @@ make icon      # redraw the icon (assets/icon.png + assets/zipix.ico)
 - WebP is written lossless (the `image` crate has no lossy WebP encoder).
 - Animated GIFs are exported as their first frame.
 - Edits live in memory: they are not saved when you quit.
-- The screenshots use generated demo landscapes, not real photos.
+- The screenshots use generated demo landscapes, not real photos (`make screenshots` retakes them).
 
 ## License
 

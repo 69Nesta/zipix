@@ -89,6 +89,11 @@ enum Aspect {
     R4x3,
     R3x2,
     R16x9,
+    /// The exact export size ("Exact size (crop)"), so the frame shows what is kept.
+    Output {
+        width: u32,
+        height: u32,
+    },
 }
 
 impl Aspect {
@@ -107,6 +112,9 @@ impl Aspect {
         let r = match self {
             Self::Free => return None,
             Self::Original => return Some(w / h),
+            // Pixel sizes are far below f32's exact-integer limit.
+            #[allow(clippy::cast_precision_loss)]
+            Self::Output { width, height } => return Some(width as f32 / height as f32),
             Self::Square => 1.0,
             Self::R4x3 => 4.0 / 3.0,
             Self::R3x2 => 3.0 / 2.0,
@@ -393,7 +401,52 @@ impl Zipix {
             _subscriptions: subs,
         };
         this.add_paths(initial, cx);
+        #[cfg(feature = "screenshots")]
+        this.screenshot_state(window, cx);
         this
+    }
+
+    /// Puts the window in the state of one README screenshot, named by the
+    /// `ZIPIX_SCREENSHOT` variable. Used by `scripts/screenshots.sh` with the
+    /// photos from `examples/demo_photos.rs`.
+    #[cfg(feature = "screenshots")]
+    fn screenshot_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let web = self.presets.iter().position(|p| p.name == "Web");
+        let state = std::env::var("ZIPIX_SCREENSHOT").unwrap_or_default();
+        if self.photos.len() < 5 {
+            return;
+        }
+        match state.as_str() {
+            "main" => {
+                if let Some(web) = web {
+                    self.apply_preset(web, window, cx);
+                }
+            }
+            "crop" => {
+                self.select(2, cx);
+                self.photos[2].edits.angle = 4.0;
+                self.photos[2].edits.crop = Some(Crop {
+                    x: 0.15,
+                    y: 0.14,
+                    w: 0.68,
+                    h: 0.68,
+                });
+                self.aspect = Aspect::R3x2;
+                self.crop_mode = true;
+                self.straighten
+                    .update(cx, |s, cx| s.set_value(4.0, window, cx));
+                self.update_thumb(2);
+                self.refresh_preview(false, cx);
+            }
+            "export" => {
+                if let Some(web) = web {
+                    self.apply_preset(web, window, cx);
+                }
+                self.select(4, cx);
+                self.export((0..self.photos.len()).collect(), cx);
+            }
+            _ => {}
+        }
     }
 
     fn busy(&self) -> bool {
@@ -473,6 +526,9 @@ impl Zipix {
                         photo.thumb = Some(thumb);
                         if !photo.edits.is_identity() {
                             this.update_thumb(i);
+                        }
+                        if this.crop_mode && this.selected == Some(i) {
+                            this.match_output_crop(cx);
                         }
                     }
                     Err(e) => this.photos[i].load_error = Some(e),
@@ -610,12 +666,65 @@ impl Zipix {
         Some((w as f32, h as f32))
     }
 
+    /// The exact export size when it crops, e.g. 1080×1350 for "Instagram 4:5".
+    fn output_aspect(&self, cx: &App) -> Option<Aspect> {
+        match self.settings(cx).size {
+            SizeMode::Crop { width, height } => Some(Aspect::Output { width, height }),
+            _ => None,
+        }
+    }
+
+    /// Aspect choices for the crop tool, the export size first when it crops.
+    fn aspect_options(&self, cx: &App) -> Vec<(Aspect, SharedString)> {
+        let output = self.output_aspect(cx).map(|a| {
+            let Aspect::Output { width, height } = a else {
+                unreachable!()
+            };
+            (a, SharedString::from(format!("Export {width}×{height}")))
+        });
+        output
+            .into_iter()
+            .chain(
+                Aspect::ALL
+                    .iter()
+                    .map(|(a, l)| (*a, SharedString::from(*l))),
+            )
+            .collect()
+    }
+
+    /// When exporting to an exact size, lock the crop frame to its shape and
+    /// center it, unless the crop already has that shape (the user framed it).
+    fn match_output_crop(&mut self, cx: &mut Context<Self>) {
+        let Some(Aspect::Output { width, height }) = self.output_aspect(cx) else {
+            if matches!(self.aspect, Aspect::Output { .. }) {
+                self.aspect = Aspect::Free;
+            }
+            return;
+        };
+        self.aspect = Aspect::Output { width, height };
+        let Some((w, h)) = self.oriented_dims() else {
+            // Size not known yet; called again once the photo is loaded.
+            return;
+        };
+        // Pixel sizes are far below f32's exact-integer limit.
+        #[allow(clippy::cast_precision_loss)]
+        let ratio = width as f32 / height as f32;
+        let current = self
+            .current()
+            .and_then(|p| p.edits.crop)
+            .map(|c| c.w * w / (c.h * h));
+        if current.is_none_or(|r| (r / ratio - 1.0).abs() > 0.005) {
+            self.set_aspect(self.aspect, cx);
+        }
+    }
+
     fn toggle_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.crop_mode {
             self.finish_crop(cx);
         } else if let Some(angle) = self.current().map(|p| p.edits.angle)
             && !self.busy()
         {
+            self.match_output_crop(cx);
             self.crop_mode = true;
             self.show_before = false;
             self.set_straighten_slider(angle, window, cx);
@@ -701,6 +810,9 @@ impl Zipix {
     // ---- preview -------------------------------------------------------------
 
     fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        if self.crop_mode {
+            self.match_output_crop(cx);
+        }
         self.refresh_preview(true, cx);
         cx.notify();
     }
@@ -1029,7 +1141,7 @@ impl Zipix {
     fn segmented(
         &self,
         id: &'static str,
-        labels: &[&'static str],
+        labels: &[SharedString],
         active: usize,
         disabled: bool,
         cx: &mut Context<Self>,
@@ -1044,7 +1156,7 @@ impl Zipix {
             .children(labels.iter().enumerate().map(|(i, label)| {
                 let button = Button::new((id, i))
                     .small()
-                    .label(*label)
+                    .label(label.clone())
                     .disabled(disabled);
                 let button = if i == active {
                     button.primary()
@@ -1082,8 +1194,9 @@ impl Zipix {
             .border_color(border);
 
         if self.crop_mode {
-            let aspect_labels: Vec<&'static str> = Aspect::ALL.iter().map(|(_, l)| *l).collect();
-            let aspect_index = Aspect::ALL
+            let options = self.aspect_options(cx);
+            let aspect_labels: Vec<SharedString> = options.iter().map(|(_, l)| l.clone()).collect();
+            let aspect_index = options
                 .iter()
                 .position(|(a, _)| *a == self.aspect)
                 .unwrap_or(0);
@@ -1096,7 +1209,9 @@ impl Zipix {
                     false,
                     cx,
                     |this, i, cx| {
-                        this.set_aspect(Aspect::ALL[i].0, cx);
+                        if let Some((a, _)) = this.aspect_options(cx).get(i) {
+                            this.set_aspect(*a, cx);
+                        }
                     },
                 ))
                 .child(div().w(px(12.)))
@@ -1152,7 +1267,7 @@ impl Zipix {
         let edited = !photo.edits.is_identity();
         let before_after = self.segmented(
             "before-after",
-            &["Before", "After"],
+            &["Before".into(), "After".into()],
             usize::from(!self.show_before),
             false,
             cx,
@@ -1921,8 +2036,10 @@ impl Zipix {
             ModeKind::Original => v_flex(),
         };
 
-        let format_labels: Vec<&'static str> =
-            OutputFormat::ALL.iter().map(|f| f.short_label()).collect();
+        let format_labels: Vec<SharedString> = OutputFormat::ALL
+            .iter()
+            .map(|f| f.short_label().into())
+            .collect();
         let format_index = OutputFormat::ALL
             .iter()
             .position(|f| *f == self.format)

@@ -12,6 +12,10 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[features]
+# Lets scripts/screenshots.sh open the window in a given state (ZIPIX_SCREENSHOT=...).
+screenshots = []
+
 # The icon example also writes a Windows .ico.
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
