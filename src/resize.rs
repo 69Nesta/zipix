@@ -605,6 +605,17 @@ pub fn render(
     })
 }
 
+/// A file size for people, e.g. "148 KB" or "2.3 MB".
+pub fn human_size(bytes: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let b = bytes as f64;
+    if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else {
+        format!("{:.0} KB", b / 1024.0)
+    }
+}
+
 pub fn format_name(format: ImageFormat) -> &'static str {
     match format {
         ImageFormat::Jpeg => "JPEG",

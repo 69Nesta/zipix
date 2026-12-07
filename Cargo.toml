@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 async-channel = "2"
+# Parallel export in the command-line mode; already used by `image`.
+rayon = "1"
 dirs = "6"
 gpui-kit = "0.12"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "rayon"] }

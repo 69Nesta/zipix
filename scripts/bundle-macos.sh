@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Build target/release/zipix.app with its icon.
 #   scripts/bundle-macos.sh
+# Set CARGO_BUILD_TARGET (e.g. x86_64-apple-darwin) to build for another Mac;
+# the app then lands in target/<target>/release/zipix.app.
 # Regenerate the icon artwork first with:
 #   cargo run --release --example icon -- assets/icon.png
 set -euo pipefail
@@ -20,11 +22,12 @@ iconutil -c icns "$iconset" -o assets/zipix.icns
 cargo build --release
 
 # 3. The .app bundle.
-app=target/release/zipix.app
+release=target/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release
+app=$release/zipix.app
 version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/zipix "$app/Contents/MacOS/zipix"
+cp "$release/zipix" "$app/Contents/MacOS/zipix"
 cp assets/zipix.icns "$app/Contents/Resources/zipix.icns"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
