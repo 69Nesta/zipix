@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
-use crate::preset::{self, Preset};
+use crate::preset;
 use crate::resize::{self, Edits, OutputFormat, Settings, SizeMode, human_size};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -88,7 +88,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             }
         },
         Some("presets") => {
-            for p in all_presets() {
+            for p in preset::all() {
                 let name = if p.builtin {
                     p.name.clone()
                 } else {
@@ -107,13 +107,6 @@ pub fn run(args: Vec<String>) -> ExitCode {
             ExitCode::SUCCESS
         }
     }
-}
-
-fn all_presets() -> Vec<Preset> {
-    preset::builtins()
-        .into_iter()
-        .chain(preset::load_user())
-        .collect()
 }
 
 #[derive(Debug)]
@@ -212,7 +205,7 @@ fn parse_export(args: impl Iterator<Item = String>) -> Result<Command, String> {
         size = Some(SizeMode::Fit { width, height });
     }
 
-    let presets = all_presets();
+    let presets = preset::all();
     let preset = match &preset_name {
         None => &presets[0],
         Some(name) => presets

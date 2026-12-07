@@ -101,6 +101,16 @@ On macOS the command lives inside the app; to type just `zipix`:
 sudo ln -sf /Applications/zipix.app/Contents/MacOS/zipix /usr/local/bin/zipix
 ```
 
+### As a Rust library
+
+The image engine (edits, resizing, encoding, presets) is its own crate, `zipix-core`, with no UI
+dependencies. See [`crates/zipix-core`](crates/zipix-core/README.md).
+
+```toml
+[dependencies]
+zipix-core = { git = "https://github.com/69Nesta/zipix" }
+```
+
 ### Keyboard shortcuts
 
 | Keys | Action |
@@ -124,8 +134,8 @@ make screenshots  # retake the README screenshots (macOS, screen unlocked)
 
 | Path | What it is |
 | --- | --- |
-| `src/resize.rs` | Decoding, edits (rotate / flip / straighten / crop), resizing and encoding. No UI. |
-| `src/preset.rs` | Built-in presets, and saving the user's own. |
+| `crates/zipix-core/src/resize.rs` | Decoding, edits (rotate / flip / straighten / crop), resizing and encoding. No UI. |
+| `crates/zipix-core/src/preset.rs` | Built-in presets, and saving the user's own. |
 | `src/app.rs` | The window: preview, crop tool, filmstrip, export settings. |
 | `src/picker.rs` | The export folder picker (opens in the photo's folder). |
 | `src/cli.rs` | The command-line mode (`zipix export`, `zipix presets`). |
