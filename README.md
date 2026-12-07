@@ -45,6 +45,14 @@
 
 ## Install
 
+### Download
+
+Prebuilt versions for macOS (Apple silicon and Intel), Linux and Windows are on the
+[Releases page](https://github.com/69Nesta/zipix/releases). They aren't signed: on macOS, after
+unzipping, run `xattr -dr com.apple.quarantine zipix.app` once (or right-click → **Open**).
+
+### From source
+
 Requirements: [Rust](https://rustup.rs) 1.88 or newer. macOS is the main target; Windows and Linux
 should build too, since GPUI supports them, but they're less tested.
 
@@ -69,6 +77,29 @@ make run ARGS="~/Pictures/trip"   # open photos or folders right away
 2. Pick a photo in the filmstrip, then rotate, flip, **Crop** and straighten it if needed.
 3. Pick a preset on the right, or **Customize…** the settings; the preview and the size readout update live.
 4. Click **Export selected** or **Export all**, then pick the folder to export to (it opens in the photo's folder).
+
+### Command line
+
+`zipix export` does the same exports without opening a window, with the same presets:
+
+```sh
+zipix export -p Web ~/Pictures/trip                  # a whole folder, Web preset
+zipix export --long-edge 1600 -f webp -o out *.jpg   # custom size and format
+zipix export -p Email --max-kb 300 photo.png         # a preset, with one setting changed
+zipix export --crop 1080x1350 --rotate 90 photo.jpg  # exact size, rotated first
+zipix presets                                        # list the presets, saved ones included
+zipix --help                                         # every option
+```
+
+Photos are processed on all CPU cores. Without `-o`, files go to a `resized` folder next to each
+photo. The exit code is 0 when everything was exported, 1 when some photos failed, 2 for a wrong
+option. Running `zipix` without a command (or with photos) still opens the app.
+
+On macOS the command lives inside the app; to type just `zipix`:
+
+```sh
+sudo ln -sf /Applications/zipix.app/Contents/MacOS/zipix /usr/local/bin/zipix
+```
 
 ### Keyboard shortcuts
 
@@ -97,12 +128,26 @@ make screenshots  # retake the README screenshots (macOS, screen unlocked)
 | `src/preset.rs` | Built-in presets, and saving the user's own. |
 | `src/app.rs` | The window: preview, crop tool, filmstrip, export settings. |
 | `src/picker.rs` | The export folder picker (opens in the photo's folder). |
-| `src/main.rs` | App startup and Finder "Open With" handling. |
+| `src/cli.rs` | The command-line mode (`zipix export`, `zipix presets`). |
+| `src/main.rs` | App startup (or the command line) and Finder "Open With" handling. |
 | `examples/icon.rs` | Draws the app icon in code. |
 | `examples/demo_photos.rs` | Generates the demo landscapes used in the screenshots. |
 | `scripts/screenshots.sh` | Opens zipix in each screenshot state and captures its window. |
 | `scripts/bundle-macos.sh` | Packages `zipix.app` and registers it with Finder. |
+| `.github/workflows/release.yml` | Builds and publishes a release when a `v*` tag is pushed. |
 | `build.rs` | Embeds the icon in the Windows `.exe`. |
+
+### Releasing
+
+Bump `version` in `Cargo.toml`, commit, then push a matching tag:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The Release workflow checks the tag matches `Cargo.toml`, runs `make check`, builds macOS (arm64 and
+x86_64 `.app`), Linux and Windows, and publishes them with checksums and generated notes. A tag with
+a dash (`v0.2.0-beta.1`) is published as a pre-release.
 
 ### Notes and limitations
 

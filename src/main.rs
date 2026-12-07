@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod cli;
 mod picker;
 mod preset;
 mod resize;
@@ -10,7 +11,15 @@ use std::path::PathBuf;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if cli::wants_cli(&args) {
+        return cli::run(args);
+    }
+
     // Files or folders given on the command line are loaded at start.
     let initial: Vec<PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
 
@@ -63,6 +72,7 @@ fn main() {
         })
         .detach();
     });
+    std::process::ExitCode::SUCCESS
 }
 
 /// `file:///Users/me/My%20Photo.jpg` → `/Users/me/My Photo.jpg`.

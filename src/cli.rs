@@ -1,0 +1,482 @@
+//! Command-line mode: `zipix export ...` resizes and converts photos without
+//! opening a window, with the same presets and settings as the app.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rayon::prelude::*;
+
+use crate::preset::{self, Preset};
+use crate::resize::{self, Edits, OutputFormat, Settings, SizeMode, human_size};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const HELP: &str = "\
+zipix: resize, crop and convert photos in batch.
+
+Usage:
+  zipix [PHOTOS OR FOLDERS...]           Open the app (with these photos)
+  zipix export [OPTIONS] <PHOTOS OR FOLDERS...>
+                                         Export without opening a window
+  zipix presets                          List the presets
+  zipix help | --help                    Show this help
+  zipix --version                        Show the version
+
+Export options (start from a preset, then override any setting):
+  -p, --preset <NAME>     Preset to start from (default: Original)
+  -o, --out <DIR>         Output folder (default: a `resized` folder next to each photo)
+  -s, --suffix <TEXT>     Added to file names, e.g. _web (default: the preset's)
+
+  Size (pick one):
+      --original-size     Keep the original size
+      --width <PX>        Fit to this width (combine with --height to fit in a box)
+      --height <PX>       Fit to this height
+      --long-edge <PX>    Scale so the longer side is this long
+      --percent <N>       Scale by a percentage
+      --crop <WxH>        Exact size, scaled to cover then center-cropped
+      --stretch <WxH>     Exact size, stretched
+      --upscale           Allow making photos larger than the original
+
+  Format:
+  -f, --format <FMT>      jpeg, png, webp, gif, bmp or same
+  -q, --quality <1-100>   JPEG quality
+      --max-kb <KB>       Maximum file size: lower quality, then size, until it fits
+      --no-max-kb         Remove the preset's file size limit
+
+  Edits (applied to every photo, before resizing):
+      --rotate <DEG>      90, 180 or 270 (clockwise), or -90
+      --flip-h            Mirror horizontally
+      --flip-v            Mirror vertically
+
+  Other:
+  -j, --jobs <N>          Photos processed at once (default: all CPU cores)
+
+Folders are scanned for images (not their subfolders). Supported inputs:
+jpg, jpeg, png, webp, gif, bmp.
+
+Examples:
+  zipix export -p Web ~/Pictures/trip
+  zipix export --long-edge 1600 -f webp -o out *.jpg
+  zipix export -p Email --max-kb 300 photo.png
+";
+
+/// Whether the arguments ask for the command-line mode rather than the app.
+pub fn wants_cli(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        // A photo or folder called "export" still opens in the app.
+        Some(cmd @ ("export" | "presets" | "help")) => !Path::new(cmd).exists(),
+        Some("-h" | "--help" | "-V" | "--version") => true,
+        _ => false,
+    }
+}
+
+pub fn run(args: Vec<String>) -> ExitCode {
+    attach_console();
+    let mut args = args.into_iter();
+    match args.next().as_deref() {
+        Some("export") => match parse_export(args) {
+            Ok(Command::Export(job)) => export(&job),
+            Ok(Command::Help) => {
+                print!("{HELP}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("zipix: {e}\nRun `zipix --help` for the options.");
+                ExitCode::from(2)
+            }
+        },
+        Some("presets") => {
+            for p in all_presets() {
+                let name = if p.builtin {
+                    p.name.clone()
+                } else {
+                    format!("{} (saved)", p.name)
+                };
+                println!("{name:<20} {}", p.describe());
+            }
+            ExitCode::SUCCESS
+        }
+        Some("-V" | "--version") => {
+            println!("zipix {VERSION}");
+            ExitCode::SUCCESS
+        }
+        _ => {
+            print!("{HELP}");
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn all_presets() -> Vec<Preset> {
+    preset::builtins()
+        .into_iter()
+        .chain(preset::load_user())
+        .collect()
+}
+
+#[derive(Debug)]
+enum Command {
+    Export(Job),
+    Help,
+}
+
+#[derive(Debug)]
+struct Job {
+    inputs: Vec<PathBuf>,
+    settings: Settings,
+    edits: Edits,
+    jobs: Option<usize>,
+}
+
+fn parse_export(args: impl Iterator<Item = String>) -> Result<Command, String> {
+    let mut args = args.peekable();
+    let mut inputs = Vec::new();
+    let mut preset_name = None;
+    let mut out_dir = None;
+    let mut suffix = None;
+    let mut size = None;
+    let (mut width, mut height) = (None, None);
+    let mut upscale = false;
+    let mut format = None;
+    let mut quality = None;
+    let mut max_kb: Option<Option<u32>> = None;
+    let mut edits = Edits::default();
+    let mut jobs = None;
+
+    while let Some(arg) = args.next() {
+        // Accept both `--opt value` and `--opt=value`.
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_owned(), Some(v.to_owned())),
+            _ => (arg.clone(), None),
+        };
+        let mut value = || -> Result<String, String> {
+            inline
+                .clone()
+                .or_else(|| args.next())
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match flag.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "-p" | "--preset" => preset_name = Some(value()?),
+            "-o" | "--out" => out_dir = Some(PathBuf::from(value()?)),
+            "-s" | "--suffix" => suffix = Some(value()?),
+            "--original-size" => size = Some(SizeMode::Original),
+            "--width" => width = Some(number(&flag, &value()?)?),
+            "--height" => height = Some(number(&flag, &value()?)?),
+            "--long-edge" => size = Some(SizeMode::LongEdge(number(&flag, &value()?)?)),
+            "--percent" => size = Some(SizeMode::Percent(number(&flag, &value()?)?)),
+            "--crop" => {
+                let (width, height) = dims(&flag, &value()?)?;
+                size = Some(SizeMode::Crop { width, height });
+            }
+            "--stretch" => {
+                let (width, height) = dims(&flag, &value()?)?;
+                size = Some(SizeMode::Stretch { width, height });
+            }
+            "--upscale" => upscale = true,
+            "-f" | "--format" => format = Some(parse_format(&value()?)?),
+            "-q" | "--quality" => {
+                let q: u8 = number(&flag, &value()?)?;
+                if !(1..=100).contains(&q) {
+                    return Err(format!("{flag} must be between 1 and 100"));
+                }
+                quality = Some(q);
+            }
+            "--max-kb" => max_kb = Some(Some(number(&flag, &value()?)?)),
+            "--no-max-kb" => max_kb = Some(None),
+            "--rotate" => match value()?.as_str() {
+                "0" => {}
+                "90" => edits.rotate_cw(),
+                "180" => {
+                    edits.rotate_cw();
+                    edits.rotate_cw();
+                }
+                "270" | "-90" => edits.rotate_ccw(),
+                v => return Err(format!("{flag} takes 90, 180, 270 or -90, not {v}")),
+            },
+            "--flip-h" => edits.flip_horizontal(),
+            "--flip-v" => edits.flip_vertical(),
+            "-j" | "--jobs" => jobs = Some(number::<usize>(&flag, &value()?)?.max(1)),
+            "--" => inputs.extend(args.by_ref().map(PathBuf::from)),
+            f if f.starts_with('-') && f.len() > 1 => return Err(format!("unknown option {f}")),
+            _ => inputs.push(PathBuf::from(arg)),
+        }
+    }
+
+    if width.is_some() || height.is_some() {
+        if size.is_some() {
+            return Err("--width/--height can't be combined with another size option".into());
+        }
+        size = Some(SizeMode::Fit { width, height });
+    }
+
+    let presets = all_presets();
+    let preset = match &preset_name {
+        None => &presets[0],
+        Some(name) => presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                let names: Vec<&str> = presets.iter().map(|p| p.name.as_str()).collect();
+                format!("no preset named {name:?}; try one of: {}", names.join(", "))
+            })?,
+    };
+    let v = preset.values;
+    let settings = Settings {
+        size: size.unwrap_or(v.size),
+        no_upscale: if upscale { false } else { v.no_upscale },
+        format: format.unwrap_or(v.format),
+        quality: quality.unwrap_or(v.quality),
+        max_bytes: max_kb.unwrap_or(v.max_kb).map(|kb| u64::from(kb) * 1024),
+        out_dir,
+        suffix: suffix.unwrap_or_else(|| preset.suffix.clone()),
+    };
+
+    if inputs.is_empty() {
+        return Err("no photos or folders given".into());
+    }
+    Ok(Command::Export(Job {
+        inputs,
+        settings,
+        edits,
+        jobs,
+    }))
+}
+
+fn number<T: std::str::FromStr>(flag: &str, v: &str) -> Result<T, String> {
+    v.trim()
+        .parse()
+        .map_err(|_| format!("{flag} expects a whole number, not {v:?}"))
+}
+
+/// `1080x1350` (also `1080X1350` or `1080×1350`).
+fn dims(flag: &str, v: &str) -> Result<(u32, u32), String> {
+    let (w, h) = v
+        .split_once(['x', 'X', '×'])
+        .ok_or_else(|| format!("{flag} expects WIDTHxHEIGHT, e.g. 1080x1350"))?;
+    let (w, h): (u32, u32) = (number(flag, w)?, number(flag, h)?);
+    if w == 0 || h == 0 {
+        return Err(format!("{flag} sizes must be above 0"));
+    }
+    Ok((w, h))
+}
+
+fn parse_format(v: &str) -> Result<OutputFormat, String> {
+    Ok(match v.to_ascii_lowercase().as_str() {
+        "jpeg" | "jpg" => OutputFormat::Jpeg,
+        "png" => OutputFormat::Png,
+        "webp" => OutputFormat::WebP,
+        "gif" => OutputFormat::Gif,
+        "bmp" => OutputFormat::Bmp,
+        "same" | "original" => OutputFormat::SameAsInput,
+        _ => {
+            return Err(format!(
+                "unknown format {v:?}; use jpeg, png, webp, gif, bmp or same"
+            ));
+        }
+    })
+}
+
+/// Expands folders into the images they contain; files are kept as given.
+fn collect_inputs(inputs: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut problems = Vec::new();
+    for input in inputs {
+        if input.is_dir() {
+            match resize::images_in_dir(input) {
+                Ok(found) if found.is_empty() => {
+                    problems.push(format!("{}: no images in this folder", input.display()));
+                }
+                Ok(found) => files.extend(found),
+                Err(e) => problems.push(format!("{}: {e}", input.display())),
+            }
+        } else if input.is_file() {
+            files.push(input.clone());
+        } else {
+            problems.push(format!("{}: no such file or folder", input.display()));
+        }
+    }
+    (files, problems)
+}
+
+fn export(job: &Job) -> ExitCode {
+    let (files, problems) = collect_inputs(&job.inputs);
+    for p in &problems {
+        eprintln!("zipix: {p}");
+    }
+    if files.is_empty() {
+        eprintln!("zipix: nothing to export");
+        return ExitCode::FAILURE;
+    }
+
+    let failed = AtomicUsize::new(0);
+    let (saved_from, saved_to) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let work = || {
+        files.par_iter().for_each(
+            |path| match resize::process(path, &job.settings, &job.edits) {
+                Ok(o) => {
+                    let before = std::fs::metadata(path).map_or(0, |m| m.len());
+                    saved_from.fetch_add(usize::try_from(before).unwrap_or(0), Ordering::Relaxed);
+                    saved_to.fetch_add(usize::try_from(o.bytes).unwrap_or(0), Ordering::Relaxed);
+                    let mut line = format!(
+                        "{} → {}  {}×{} · {}",
+                        path.display(),
+                        o.output.display(),
+                        o.width,
+                        o.height,
+                        human_size(o.bytes)
+                    );
+                    if o.over_limit {
+                        let _ = write!(line, " (still over the size limit)");
+                    }
+                    println!("{line}");
+                }
+                Err(e) => {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("zipix: {}: {e}", path.display());
+                }
+            },
+        );
+    };
+    match job.jobs {
+        Some(n) => match rayon::ThreadPoolBuilder::new().num_threads(n).build() {
+            Ok(pool) => pool.install(work),
+            Err(_) => work(),
+        },
+        None => work(),
+    }
+
+    let failed = failed.into_inner();
+    let (from, to) = (saved_from.into_inner(), saved_to.into_inner());
+    let mut summary = format!(
+        "Exported {} of {} photos",
+        files.len() - failed,
+        files.len()
+    );
+    if from > 0 {
+        let _ = write!(
+            summary,
+            ": {} → {}",
+            human_size(from as u64),
+            human_size(to as u64)
+        );
+    }
+    eprintln!("{summary}");
+    if failed == 0 && problems.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Release builds on Windows are GUI programs with no console of their own:
+/// borrow the terminal zipix was started from so output shows up there.
+#[cfg(windows)]
+fn attach_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // SAFETY: plain Win32 call with no pointers; failing just means no console.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_console() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Job, String> {
+        match parse_export(args.iter().map(|s| (*s).to_owned()))? {
+            Command::Export(job) => Ok(job),
+            Command::Help => Err("help".into()),
+        }
+    }
+
+    #[test]
+    fn defaults_to_the_original_preset() {
+        let job = parse(&["a.jpg"]).unwrap();
+        assert!(job.settings.keeps_file());
+        assert!(job.edits.is_identity());
+        assert_eq!(job.inputs, vec![PathBuf::from("a.jpg")]);
+    }
+
+    #[test]
+    fn options_override_the_preset() {
+        let job = parse(&[
+            "-p",
+            "web",
+            "--width=800",
+            "--height",
+            "600",
+            "-f",
+            "png",
+            "-o",
+            "out",
+            "a.jpg",
+            "b.png",
+        ])
+        .unwrap();
+        let s = &job.settings;
+        assert_eq!(
+            s.size,
+            SizeMode::Fit {
+                width: Some(800),
+                height: Some(600)
+            }
+        );
+        assert_eq!(s.format, OutputFormat::Png);
+        assert_eq!(s.suffix, "_web");
+        assert_eq!(s.out_dir.as_deref(), Some(Path::new("out")));
+        assert_eq!(job.inputs.len(), 2);
+    }
+
+    #[test]
+    fn parses_sizes_and_edits() {
+        let job = parse(&[
+            "--crop",
+            "1080x1350",
+            "--rotate",
+            "-90",
+            "--flip-h",
+            "a.jpg",
+        ])
+        .unwrap();
+        assert_eq!(
+            job.settings.size,
+            SizeMode::Crop {
+                width: 1080,
+                height: 1350
+            }
+        );
+        assert_eq!(job.edits.quarter_turns, 3);
+        let job = parse(&["-p", "email", "--no-max-kb", "a.jpg"]).unwrap();
+        assert_eq!(job.settings.max_bytes, None);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--nope", "a.jpg"]).is_err());
+        assert!(parse(&["-q", "0", "a.jpg"]).is_err());
+        assert!(parse(&["--crop", "100", "a.jpg"]).is_err());
+        assert!(parse(&["-p", "missing", "a.jpg"]).is_err());
+        assert!(parse(&["--long-edge", "10", "--width", "5", "a.jpg"]).is_err());
+    }
+
+    #[test]
+    fn only_commands_start_the_cli() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(wants_cli(&args(&["export", "a.jpg"])));
+        assert!(wants_cli(&args(&["--version"])));
+        assert!(!wants_cli(&args(&["a.jpg"])));
+        assert!(!wants_cli(&args(&[])));
+    }
+}

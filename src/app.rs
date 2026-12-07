@@ -19,7 +19,7 @@ use image::{DynamicImage, ImageFormat};
 
 use crate::picker;
 use crate::preset::{self, Preset, Values};
-use crate::resize::{self, Crop, Edits, MAX_ANGLE, OutputFormat, Settings, SizeMode};
+use crate::resize::{self, Crop, Edits, MAX_ANGLE, OutputFormat, Settings, SizeMode, human_size};
 
 /// Longest side of the on-screen preview (sharp on 2x displays).
 const PREVIEW_MAX: u32 = 2048;
@@ -2413,16 +2413,6 @@ fn to_render_image(img: &DynamicImage) -> Arc<RenderImage> {
         px.0.swap(0, 2); // GPUI textures are BGRA.
     }
     Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
-}
-
-fn human_size(bytes: u64) -> String {
-    #[allow(clippy::cast_precision_loss)]
-    let b = bytes as f64;
-    if b >= 1024.0 * 1024.0 {
-        format!("{:.1} MB", b / (1024.0 * 1024.0))
-    } else {
-        format!("{:.0} KB", b / 1024.0)
-    }
 }
 
 #[cfg(test)]
