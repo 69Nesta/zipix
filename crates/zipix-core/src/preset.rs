@@ -56,6 +56,21 @@ impl Preset {
         }
     }
 
+    /// Export settings that do what this preset does. The output folder is
+    /// left unset: a `resized` folder next to each photo.
+    pub fn settings(&self) -> Settings {
+        let v = self.values;
+        Settings {
+            size: v.size,
+            no_upscale: v.no_upscale,
+            format: v.format,
+            quality: v.quality,
+            max_bytes: v.max_kb.map(|kb| u64::from(kb) * 1024),
+            out_dir: None,
+            suffix: self.suffix.clone(),
+        }
+    }
+
     /// One line describing what the preset does, e.g. "Long edge 2048 px · JPEG 82".
     pub fn describe(&self) -> String {
         let v = &self.values;
@@ -145,11 +160,24 @@ pub fn builtins() -> Vec<Preset> {
     ]
 }
 
+/// Built-in and saved presets, built-in first.
+pub fn all() -> Vec<Preset> {
+    builtins().into_iter().chain(load_user()).collect()
+}
+
+/// The built-in or saved preset with this name, ignoring case.
+pub fn find(name: &str) -> Option<Preset> {
+    all()
+        .into_iter()
+        .find(|p| p.name.eq_ignore_ascii_case(name))
+}
+
 fn file() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("zipix").join("presets.json"))
 }
 
-/// The user's saved presets. A missing or unreadable file means none.
+/// The user's saved presets (in the zipix config folder, e.g.
+/// `~/Library/Application Support/zipix/presets.json`). A missing or unreadable file means none.
 pub fn load_user() -> Vec<Preset> {
     file()
         .and_then(|f| fs::read(f).ok())
@@ -176,15 +204,7 @@ mod tests {
     #[test]
     fn default_preset_keeps_files() {
         let original = &builtins()[0];
-        let settings = Settings {
-            size: original.values.size,
-            no_upscale: original.values.no_upscale,
-            format: original.values.format,
-            quality: original.values.quality,
-            max_bytes: None,
-            out_dir: None,
-            suffix: original.suffix.clone(),
-        };
+        let settings = original.settings();
         assert!(settings.keeps_file());
         assert_eq!(Values::of(&settings), original.values);
     }

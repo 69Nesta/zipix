@@ -23,16 +23,16 @@ release: ## Optimized build
 	cargo build --release
 
 test: ## Run the tests
-	cargo test
+	cargo test --workspace
 
 lint: ## Clippy, warnings as errors
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets -- -D warnings
 
 fmt: ## Format the code
-	cargo fmt
+	cargo fmt --all
 
 fmt-check: ## Check formatting without changing files
-	cargo fmt --check
+	cargo fmt --all --check
 
 check: fmt-check lint test ## Everything CI should run
 

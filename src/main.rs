@@ -3,8 +3,9 @@
 mod app;
 mod cli;
 mod picker;
-mod preset;
-mod resize;
+
+// The image engine lives in its own crate, usable without the UI.
+use zipix_core::{preset, resize};
 
 use std::path::PathBuf;
 

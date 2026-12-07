@@ -1,0 +1,17 @@
+[package]
+name = "zipix-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Resize, crop, straighten and convert photos: the image engine of the zipix app, without its UI"
+license = "MIT"
+repository = "https://github.com/69Nesta/zipix"
+readme = "README.md"
+keywords = ["image", "resize", "photo", "batch", "jpeg"]
+categories = ["multimedia::images"]
+
+[dependencies]
+dirs = "6"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "rayon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

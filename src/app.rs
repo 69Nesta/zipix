@@ -389,10 +389,7 @@ impl Zipix {
             percent,
             quality,
             straighten,
-            presets: preset::builtins()
-                .into_iter()
-                .chain(preset::load_user())
-                .collect(),
+            presets: preset::all(),
             show_custom: false,
             preset_name,
             preset_error: None,
