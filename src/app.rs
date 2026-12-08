@@ -35,6 +35,12 @@ const CROP_DEBOUNCE: Duration = Duration::from_millis(40);
 const MIN_CROP: f32 = 0.02;
 /// Space around the image in crop mode, in pixels.
 const CROP_PAD: f32 = 28.0;
+/// Space around the preview when it fits the window, in pixels.
+const VIEW_PAD: f32 = 24.0;
+/// Closest zoom, in image pixels per screen pixel (800%).
+const MAX_ZOOM: f32 = 8.0;
+/// Zoom change of one step (keys, buttons, a mouse wheel notch).
+const ZOOM_STEP: f32 = 1.25;
 
 actions!(
     zipix,
@@ -44,7 +50,11 @@ actions!(
         RemoveSelected,
         RotateLeft,
         RotateRight,
-        ExitCrop
+        ExitCrop,
+        ZoomIn,
+        ZoomOut,
+        ZoomFit,
+        ZoomActual
     ]
 );
 
@@ -60,6 +70,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-]", RotateRight, Some(CONTEXT)),
         KeyBinding::new("escape", ExitCrop, Some(CONTEXT)),
         KeyBinding::new("enter", ExitCrop, Some(CONTEXT)),
+        KeyBinding::new("cmd-=", ZoomIn, Some(CONTEXT)),
+        KeyBinding::new("cmd-+", ZoomIn, Some(CONTEXT)),
+        KeyBinding::new("cmd--", ZoomOut, Some(CONTEXT)),
+        KeyBinding::new("cmd-0", ZoomFit, Some(CONTEXT)),
+        KeyBinding::new("cmd-1", ZoomActual, Some(CONTEXT)),
     ]);
 }
 
@@ -246,6 +261,8 @@ struct Rendered {
     /// Rotated/flipped but uncropped, for the crop tool.
     oriented: Arc<RenderImage>,
     info: Option<PreviewInfo>,
+    /// The export result at full resolution, for zooming in.
+    after_src: Option<Arc<DynamicImage>>,
 }
 
 #[derive(Default)]
@@ -258,6 +275,34 @@ struct Preview {
     error: Option<String>,
     busy: bool,
     generation: u64,
+    /// The export result at full resolution, and the same as a texture once zoomed in.
+    after_src: Option<Arc<DynamicImage>>,
+    after_full: Option<Arc<RenderImage>>,
+    /// The original as a full-resolution texture, once zoomed in.
+    before_full: Option<Arc<RenderImage>>,
+    /// Full-resolution textures being made: (before, after).
+    full_pending: (bool, bool),
+}
+
+/// A zoomed-in view of the preview. Relative to "fit", so before and after
+/// (which can have different resolutions) show the same area.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Zoom {
+    /// Multiple of the fitting scale, above 1.
+    factor: f32,
+    /// The image point at the center of the view, 0..1 on each axis.
+    cx: f32,
+    cy: f32,
+}
+
+/// Where the shown image is laid out in the preview area, in pixels.
+struct ViewLayout {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    /// Screen pixels per image pixel at "fit".
+    fit: f32,
 }
 
 pub struct Zipix {
@@ -314,6 +359,14 @@ pub struct Zipix {
     preset_error: Option<String>,
 
     exporting: usize,
+
+    /// `None` fits the photo in the window.
+    zoom: Option<Zoom>,
+    /// A drag moving the zoomed view: where it started, and the view then.
+    pan: Option<(Point<Pixels>, Zoom)>,
+    /// Device pixels per screen pixel, from the last frame.
+    scale_factor: f32,
+
     _subscriptions: Vec<Subscription>,
 }
 
@@ -459,6 +512,9 @@ impl Zipix {
             preset_name,
             preset_error: None,
             exporting: 0,
+            zoom: None,
+            pan: None,
+            scale_factor: 2.0,
             _subscriptions: subs,
         };
         this.add_paths(initial, cx);
@@ -514,6 +570,14 @@ impl Zipix {
                 self.bg_bar = true;
                 self.photos[i].edits.background = Some(Background::Ai(self.ai_model));
                 self.refresh_preview(false, cx);
+            }
+            "zoom" => {
+                self.select(3, cx);
+                self.zoom = Some(Zoom {
+                    factor: 3.0,
+                    cx: 0.62,
+                    cy: 0.45,
+                });
             }
             "export" => {
                 if let Some(web) = web {
@@ -811,6 +875,8 @@ impl Zipix {
             self.match_output_crop(cx);
             self.crop_mode = true;
             self.show_before = false;
+            self.zoom = None;
+            self.pan = None;
             self.set_straighten_slider(angle, window, cx);
             self.refresh_preview(false, cx);
         }
@@ -870,6 +936,21 @@ impl Zipix {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((start, zoom)) = self.pan
+            && let Some(layout) = self.view_layout()
+        {
+            let (dx, dy) = (
+                (event.position.x - start.x).as_f32(),
+                (event.position.y - start.y).as_f32(),
+            );
+            self.zoom = Some(self.clamp_zoom(Zoom {
+                cx: zoom.cx - dx / layout.width,
+                cy: zoom.cy - dy / layout.height,
+                ..zoom
+            }));
+            cx.notify();
+            return;
+        }
         let Some(drag) = self.drag else { return };
         let Some(i) = self.selected else { return };
         let dx = (event.position.x - drag.start.x).as_f32() / drag.view.0;
@@ -883,6 +964,9 @@ impl Zipix {
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.pan.take().is_some() {
+            cx.notify();
+        }
         if self.drag.take().is_some()
             && let Some(i) = self.selected
         {
@@ -911,6 +995,9 @@ impl Zipix {
             self.garbage.extend(self.preview.after.take());
             self.garbage.extend(self.preview.oriented.take());
             self.garbage.extend(self.source.take().map(|s| s.before));
+            self.garbage.extend(self.preview.after_full.take());
+            self.garbage.extend(self.preview.before_full.take());
+            self.zoom = None;
             self.preview = Preview {
                 generation,
                 ..Preview::default()
@@ -923,6 +1010,11 @@ impl Zipix {
             // New photo: drop the old preview so the thumbnail shows while loading.
             self.garbage.extend(self.preview.after.take());
             self.garbage.extend(self.preview.oriented.take());
+            self.garbage.extend(self.preview.after_full.take());
+            self.garbage.extend(self.preview.before_full.take());
+            self.preview.after_src = None;
+            self.zoom = None;
+            self.pan = None;
             self.preview.before = None;
             self.preview.info = None;
             self.preview.path = Some(path.clone());
@@ -991,6 +1083,9 @@ impl Zipix {
                         this.preview.before = Some(r.source.before.clone());
                         if let Some(after) = r.after {
                             this.garbage.extend(this.preview.after.replace(after));
+                            // The zoomed-in texture showed the previous result.
+                            this.garbage.extend(this.preview.after_full.take());
+                            this.preview.after_src = r.after_src;
                         }
                         this.garbage
                             .extend(this.preview.oriented.replace(r.oriented));
@@ -1012,9 +1107,274 @@ impl Zipix {
                             }
                         }
                         this.source = Some(r.source);
+                        this.ensure_full(cx);
                     }
                     Err(e) => this.preview.error = Some(e),
                 }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ---- zoom ----------------------------------------------------------------
+
+    /// Full-resolution size of the image shown (the original, or the export result).
+    fn shown_dims(&self) -> Option<(f32, f32)> {
+        let img = if self.show_before {
+            self.source.as_ref().map(|s| &s.image)?
+        } else {
+            self.preview.after_src.as_ref()?
+        };
+        // Image sides are far below f32's exact-integer limit.
+        #[allow(clippy::cast_precision_loss)]
+        Some((img.width() as f32, img.height() as f32))
+    }
+
+    /// Where the shown image goes in the preview area, at the current zoom.
+    fn view_layout(&self) -> Option<ViewLayout> {
+        let bounds = self.canvas_bounds.get()?;
+        let (w, h) = self.shown_dims()?;
+        let (bw, bh) = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
+        let fit = ((bw - 2.0 * VIEW_PAD).max(10.0) / w).min((bh - 2.0 * VIEW_PAD).max(10.0) / h);
+        let zoom = self.zoom.unwrap_or(Zoom {
+            factor: 1.0,
+            cx: 0.5,
+            cy: 0.5,
+        });
+        let (width, height) = (w * fit * zoom.factor, h * fit * zoom.factor);
+        Some(ViewLayout {
+            left: bw / 2.0 - zoom.cx * width,
+            top: bh / 2.0 - zoom.cy * height,
+            width,
+            height,
+            fit,
+        })
+    }
+
+    /// Keep the view on the image: centered when smaller than the area, else no empty edge.
+    fn clamp_zoom(&self, mut zoom: Zoom) -> Zoom {
+        let (Some(bounds), Some((w, h))) = (self.canvas_bounds.get(), self.shown_dims()) else {
+            return zoom;
+        };
+        let (bw, bh) = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
+        let fit = ((bw - 2.0 * VIEW_PAD).max(10.0) / w).min((bh - 2.0 * VIEW_PAD).max(10.0) / h);
+        let (iw, ih) = (w * fit * zoom.factor, h * fit * zoom.factor);
+        let clamp = |c: f32, view: f32, size: f32| {
+            let half = view / 2.0 / size;
+            if half >= 0.5 {
+                0.5
+            } else {
+                c.clamp(half, 1.0 - half)
+            }
+        };
+        zoom.cx = clamp(zoom.cx, bw, iw);
+        zoom.cy = clamp(zoom.cy, bh, ih);
+        zoom
+    }
+
+    /// Current zoom as image pixels per device pixel (1 = 100%).
+    fn zoom_percent(&self) -> Option<f32> {
+        let layout = self.view_layout()?;
+        Some(layout.fit * self.zoom.map_or(1.0, |z| z.factor) * self.scale_factor)
+    }
+
+    /// Zoom to `factor` × fit, keeping the image point under `anchor` (a window
+    /// position; the view center when `None`) in place.
+    fn zoom_to(&mut self, factor: f32, anchor: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let (Some(bounds), Some(layout)) = (self.canvas_bounds.get(), self.view_layout()) else {
+            return;
+        };
+        let max = (MAX_ZOOM / (layout.fit * self.scale_factor)).max(2.0);
+        let factor = factor.min(max);
+        if factor <= 1.001 {
+            self.zoom = None;
+            cx.notify();
+            return;
+        }
+        let (ax, ay) = anchor.map_or(
+            (
+                bounds.size.width.as_f32() / 2.0,
+                bounds.size.height.as_f32() / 2.0,
+            ),
+            |p| {
+                (
+                    (p.x - bounds.origin.x).as_f32(),
+                    (p.y - bounds.origin.y).as_f32(),
+                )
+            },
+        );
+        // The image point under the anchor, before and after.
+        let (u, v) = (
+            (ax - layout.left) / layout.width,
+            (ay - layout.top) / layout.height,
+        );
+        let old = self.zoom.map_or(1.0, |z| z.factor);
+        let (width, height) = (layout.width / old * factor, layout.height / old * factor);
+        let zoom = Zoom {
+            factor,
+            cx: (bounds.size.width.as_f32() / 2.0 - (ax - u * width)) / width,
+            cy: (bounds.size.height.as_f32() / 2.0 - (ay - v * height)) / height,
+        };
+        self.zoom = Some(self.clamp_zoom(zoom));
+        self.ensure_full(cx);
+        cx.notify();
+    }
+
+    fn zoom_by(&mut self, step: f32, anchor: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let factor = self.zoom.map_or(1.0, |z| z.factor) * step;
+        self.zoom_to(factor, anchor, cx);
+    }
+
+    /// 100%: one image pixel per screen pixel (or twice the fit for small images).
+    fn zoom_actual(&mut self, anchor: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let Some(layout) = self.view_layout() else {
+            return;
+        };
+        let factor = (1.0 / (layout.fit * self.scale_factor)).max(2.0);
+        self.zoom_to(factor, anchor, cx);
+    }
+
+    /// Move the zoomed view by a screen distance.
+    fn pan_by(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
+        let (Some(zoom), Some(layout)) = (self.zoom, self.view_layout()) else {
+            return;
+        };
+        self.zoom = Some(self.clamp_zoom(Zoom {
+            cx: zoom.cx - dx / layout.width,
+            cy: zoom.cy - dy / layout.height,
+            ..zoom
+        }));
+        cx.notify();
+    }
+
+    fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_by(ZOOM_STEP, None, cx);
+    }
+
+    fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_by(1.0 / ZOOM_STEP, None, cx);
+    }
+
+    fn on_zoom_fit(&mut self, _: &ZoomFit, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoom = None;
+        cx.notify();
+    }
+
+    fn on_zoom_actual(&mut self, _: &ZoomActual, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_actual(None, cx);
+    }
+
+    /// Mouse wheel: zoom. Trackpad: two fingers move the view, ⌘ or Ctrl zooms.
+    fn on_preview_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.crop_mode {
+            return;
+        }
+        match e.delta {
+            ScrollDelta::Lines(d) => {
+                self.zoom_by(ZOOM_STEP.powf(d.y.clamp(-3.0, 3.0)), Some(e.position), cx);
+            }
+            ScrollDelta::Pixels(d) if e.modifiers.platform || e.modifiers.control => {
+                self.zoom_by((d.y.as_f32() * 0.01).exp(), Some(e.position), cx);
+            }
+            ScrollDelta::Pixels(d) => self.pan_by(d.x.as_f32(), d.y.as_f32(), cx),
+        }
+    }
+
+    fn on_preview_pinch(&mut self, e: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.crop_mode {
+            self.zoom_by(1.0 + e.delta, Some(e.position), cx);
+        }
+    }
+
+    fn on_preview_mouse_down(
+        &mut self,
+        e: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if e.click_count == 2 {
+            if self.zoom.is_some() {
+                self.zoom = None;
+                cx.notify();
+            } else {
+                self.zoom_actual(Some(e.position), cx);
+            }
+        } else if let Some(zoom) = self.zoom {
+            self.pan = Some((e.position, zoom));
+        }
+    }
+
+    /// Make the full-resolution texture of the shown image once the zoom shows
+    /// more detail than the screen-sized preview has.
+    fn ensure_full(&mut self, cx: &mut Context<Self>) {
+        let (Some(layout), Some((w, h))) = (self.view_layout(), self.shown_dims()) else {
+            return;
+        };
+        let shown_px = layout.width.max(layout.height) * self.scale_factor;
+        // Precision is irrelevant for this comparison.
+        #[allow(clippy::cast_precision_loss)]
+        let preview_px = w.max(h).min(PREVIEW_MAX as f32);
+        if self.zoom.is_none() || shown_px <= preview_px * 1.05 {
+            return;
+        }
+        let before = self.show_before;
+        let (has, pending) = if before {
+            (
+                self.preview.before_full.is_some(),
+                self.preview.full_pending.0,
+            )
+        } else {
+            (
+                self.preview.after_full.is_some(),
+                self.preview.full_pending.1,
+            )
+        };
+        let src = if before {
+            self.source.as_ref().map(|s| s.image.clone())
+        } else {
+            self.preview.after_src.clone()
+        };
+        let Some(src) = src.filter(|_| !has && !pending) else {
+            return;
+        };
+        // Larger textures than the GPU takes stay at preview resolution.
+        if src.width().max(src.height()) > 16_384 {
+            return;
+        }
+        if before {
+            self.preview.full_pending.0 = true;
+        } else {
+            self.preview.full_pending.1 = true;
+        }
+        let generation = self.preview.generation;
+        let path = self.preview.path.clone();
+        cx.spawn(async move |this, cx| {
+            let texture = cx
+                .background_spawn(async move { to_render_image(&src) })
+                .await;
+            this.update(cx, |this, cx| {
+                let current = if before {
+                    this.preview.path == path
+                } else {
+                    this.preview.generation == generation
+                };
+                if before {
+                    this.preview.full_pending.0 = false;
+                } else {
+                    this.preview.full_pending.1 = false;
+                }
+                if !current {
+                    this.garbage.push(texture);
+                    return;
+                }
+                let slot = if before {
+                    &mut this.preview.before_full
+                } else {
+                    &mut this.preview.after_full
+                };
+                this.garbage.extend(slot.replace(texture));
                 cx.notify();
             })
             .ok();
@@ -1514,6 +1874,7 @@ impl Zipix {
             cx,
             |this, i, cx| {
                 this.show_before = i == 0;
+                this.ensure_full(cx);
                 cx.notify();
             },
         );
@@ -1600,6 +1961,56 @@ impl Zipix {
         })
         .child(div().w(px(8.)))
         .child(before_after)
+    }
+
+    /// − 57% + Fit 100%
+    fn render_zoom_controls(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let label = match (self.zoom, self.zoom_percent()) {
+            (_, Some(p)) => format!("{:.0}%", p * 100.0),
+            (None, None) => "Fit".to_owned(),
+            (Some(_), None) => String::new(),
+        };
+        let button = |id: &'static str, text: &'static str, tooltip: &'static str| {
+            Button::new(id)
+                .xsmall()
+                .ghost()
+                .label(text)
+                .tooltip(tooltip)
+        };
+        h_flex()
+            .gap_1()
+            .flex_none()
+            .child(
+                button("zoom-out", "−", "Zoom out (⌘−)")
+                    .disabled(self.zoom.is_none())
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.zoom_by(1.0 / ZOOM_STEP, None, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(44.))
+                    .text_center()
+                    .text_color(muted)
+                    .child(label),
+            )
+            .child(
+                button("zoom-in", "+", "Zoom in (⌘+, scroll or pinch)")
+                    .on_click(cx.listener(|this, _, _, cx| this.zoom_by(ZOOM_STEP, None, cx))),
+            )
+            .child(
+                button("zoom-fit", "Fit", "Fit in the window (⌘0)")
+                    .selected(self.zoom.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.zoom = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                button("zoom-100", "100%", "Actual pixels (⌘1, or double-click)")
+                    .on_click(cx.listener(|this, _, _, cx| this.zoom_actual(None, cx))),
+            )
     }
 
     /// What the background removal is busy with for this photo, if anything.
@@ -1949,19 +2360,66 @@ impl Zipix {
                 self.preview.after.clone()
             }
             .or_else(|| photo.thumb.clone());
+            // Zoomed in far enough, the full-resolution texture replaces the preview.
+            let full = if self.show_before {
+                self.preview.before_full.clone()
+            } else {
+                self.preview.after_full.clone()
+            };
+            let shown = self.zoom.and(full).or(shown);
             let working = self.background_status(photo).filter(|_| !self.show_before);
+            let cell = self.canvas_bounds.clone();
+            let measure = canvas(
+                move |bounds, window, _| {
+                    if cell.get() != Some(bounds) {
+                        cell.set(Some(bounds));
+                        window.refresh(); // lay the image out again with the real size
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full();
+            let layout = self.view_layout();
+            let cursor = match (self.zoom, self.pan) {
+                (Some(_), Some(_)) => CursorStyle::ClosedHand,
+                (Some(_), None) => CursorStyle::OpenHand,
+                _ => CursorStyle::Arrow,
+            };
             div()
+                .id("preview-canvas")
                 .relative()
                 .flex_1()
                 .min_h_0()
-                .p_6()
+                .overflow_hidden()
                 .bg(canvas_bg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .map(|el| match shown {
-                    Some(image) => el.child(img(image).size_full().object_fit(ObjectFit::Contain)),
-                    None => el.child(Spinner::new()),
+                .cursor(cursor)
+                .on_scroll(cx.listener(Self::on_preview_scroll))
+                .on_pinch(cx.listener(Self::on_preview_pinch))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_preview_mouse_down))
+                .child(measure)
+                .map(|el| match (shown, layout) {
+                    (Some(image), Some(l)) => el.child(
+                        img(image)
+                            .absolute()
+                            .left(px(l.left))
+                            .top(px(l.top))
+                            .w(px(l.width))
+                            .h(px(l.height))
+                            .object_fit(ObjectFit::Fill),
+                    ),
+                    // Before the first layout or while the export result is unknown.
+                    (Some(image), None) => el
+                        .p_6()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(img(image).size_full().object_fit(ObjectFit::Contain)),
+                    (None, _) => el
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Spinner::new()),
                 })
                 // While the model works, a badge over the image says so.
                 .when_some(working, |el, text| {
@@ -2102,7 +2560,10 @@ impl Zipix {
                     .border_color(border)
                     .child(info)
                     .child(div().flex_1())
-                    .children(status),
+                    .children(status)
+                    .when(!self.crop_mode, |el| {
+                        el.child(self.render_zoom_controls(cx))
+                    }),
             )
             .into_any_element()
     }
@@ -2612,11 +3073,14 @@ impl Zipix {
 
 impl Render for Zipix {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.scale_factor = window.scale_factor();
         let garbage = std::mem::take(&mut self.garbage);
         let live = [
             self.preview.before.as_ref(),
             self.preview.after.as_ref(),
             self.preview.oriented.as_ref(),
+            self.preview.before_full.as_ref(),
+            self.preview.after_full.as_ref(),
             self.source.as_ref().map(|s| &s.before),
         ];
         for image in garbage {
@@ -2643,6 +3107,10 @@ impl Render for Zipix {
             .on_action(cx.listener(Self::on_rotate_left))
             .on_action(cx.listener(Self::on_rotate_right))
             .on_action(cx.listener(Self::on_exit_crop))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_fit))
+            .on_action(cx.listener(Self::on_zoom_actual))
             // Crop drags are tracked on the whole window so they continue off the image.
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -2772,6 +3240,7 @@ fn render_preview(
             after: None,
             oriented,
             info: None,
+            after_src: None,
         });
     }
     if settings.keeps_file() && edits.is_identity() {
@@ -2786,11 +3255,13 @@ fn render_preview(
             copied: true,
         };
         let after = Some(source.before.clone());
+        let after_src = Some(source.image.clone());
         return Ok(Rendered {
             source,
             after,
             oriented,
             info: Some(info),
+            after_src,
         });
     }
     let rendered =
@@ -2815,6 +3286,7 @@ fn render_preview(
         after,
         oriented,
         info: Some(info),
+        after_src: Some(Arc::new(shown)),
     })
 }
 
