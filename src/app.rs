@@ -54,7 +54,17 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomFit,
-        ZoomActual
+        ZoomActual,
+        AddPhotos,
+        AddFolder,
+        ExportSelected,
+        ExportAll,
+        ToggleExportSettings,
+        ToggleCrop,
+        ToggleBackground,
+        ToggleOriginal,
+        ResetEdits,
+        ClearAll
     ]
 );
 
@@ -75,6 +85,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd--", ZoomOut, Some(CONTEXT)),
         KeyBinding::new("cmd-0", ZoomFit, Some(CONTEXT)),
         KeyBinding::new("cmd-1", ZoomActual, Some(CONTEXT)),
+        KeyBinding::new("cmd-o", AddPhotos, Some(CONTEXT)),
+        KeyBinding::new("cmd-shift-o", AddFolder, Some(CONTEXT)),
+        KeyBinding::new("cmd-e", ExportSelected, Some(CONTEXT)),
+        KeyBinding::new("cmd-shift-e", ExportAll, Some(CONTEXT)),
+        KeyBinding::new("cmd-alt-s", ToggleExportSettings, Some(CONTEXT)),
+        KeyBinding::new("cmd-k", ToggleCrop, Some(CONTEXT)),
+        KeyBinding::new("cmd-b", ToggleBackground, Some(CONTEXT)),
+        KeyBinding::new("cmd-shift-b", ToggleOriginal, Some(CONTEXT)),
     ]);
 }
 
@@ -359,6 +377,8 @@ pub struct Zipix {
     preset_error: Option<String>,
 
     exporting: usize,
+    /// Show the export settings panel on the right.
+    show_sidebar: bool,
 
     /// `None` fits the photo in the window.
     zoom: Option<Zoom>,
@@ -503,6 +523,7 @@ impl Zipix {
             bg_bar: false,
             bg_tolerance,
             api_key,
+            show_sidebar: true,
             model_download: None,
             ai_model: AiModel::default(),
             removing_bg: false,
@@ -555,6 +576,7 @@ impl Zipix {
                 self.update_thumb(2);
                 self.refresh_preview(false, cx);
             }
+            "settings" => cx.defer(crate::settings_window::open),
             "background" => {
                 // A photo named like "mug…" if there is one, with the AI method.
                 let i = self
@@ -1416,6 +1438,7 @@ impl Zipix {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.model_download = None;
+                crate::settings_window::refresh(cx);
                 match result {
                     Ok(_) => this.refresh_preview(false, cx),
                     Err(e) => {
@@ -1463,6 +1486,21 @@ impl Zipix {
         });
     }
 
+    /// The saved key changed in the settings window: show it here too.
+    pub fn reload_api_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = background::stored_api_key().unwrap_or_default();
+        self.api_key
+            .update(cx, |s, cx| s.set_value(key, window, cx));
+        self.bg_notice = None;
+        if self
+            .current()
+            .is_some_and(|p| p.edits.background == Some(Background::Api))
+        {
+            self.refresh_preview(false, cx);
+        }
+        cx.notify();
+    }
+
     fn save_api_key(&mut self, cx: &mut Context<Self>) {
         let key = self.api_key.read(cx).value().trim().to_owned();
         self.bg_notice = Some(match background::store_api_key(&key) {
@@ -1470,6 +1508,7 @@ impl Zipix {
             Ok(()) => "Key saved".to_owned(),
             Err(e) => format!("Couldn't save the key: {e}"),
         });
+        crate::settings_window::refresh(cx);
         if self
             .current()
             .is_some_and(|p| p.edits.background == Some(Background::Api))
@@ -2156,11 +2195,16 @@ impl Zipix {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let cell = self.canvas_bounds.clone();
+        let me = cx.entity_id();
         let measure = canvas(
             move |bounds, window, _| {
                 if cell.get() != Some(bounds) {
                     cell.set(Some(bounds));
-                    window.refresh(); // lay the image out again with the real size
+                    // Lay the image out again with the real size, in a new frame.
+                    window.on_next_frame(move |window, cx| {
+                        cx.notify(me);
+                        window.refresh();
+                    });
                 }
             },
             |_, _, _, _| {},
@@ -2369,11 +2413,16 @@ impl Zipix {
             let shown = self.zoom.and(full).or(shown);
             let working = self.background_status(photo).filter(|_| !self.show_before);
             let cell = self.canvas_bounds.clone();
+            let me = cx.entity_id();
             let measure = canvas(
                 move |bounds, window, _| {
                     if cell.get() != Some(bounds) {
                         cell.set(Some(bounds));
-                        window.refresh(); // lay the image out again with the real size
+                        // Lay the image out again with the real size, in a new frame.
+                        window.on_next_frame(move |window, cx| {
+                            cx.notify(me);
+                            window.refresh();
+                        });
                     }
                 },
                 |_, _, _, _| {},
@@ -2995,10 +3044,22 @@ impl Zipix {
             .p_4()
             .gap_3()
             .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Export settings"),
+                h_flex()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Export settings"),
+                    )
+                    .child(
+                        Button::new("app-settings")
+                            .ghost()
+                            .small()
+                            .label("Settings…")
+                            .tooltip("Models, API key and files (⌘,)")
+                            .on_click(|_, _, cx| crate::settings_window::open(cx)),
+                    ),
             )
             .child(section("Presets"))
             .child(presets)
@@ -3111,6 +3172,48 @@ impl Render for Zipix {
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_fit))
             .on_action(cx.listener(Self::on_zoom_actual))
+            .on_action(cx.listener(|this, _: &AddPhotos, _, cx| {
+                if !this.busy() {
+                    this.prompt(false, true, cx, Self::add_paths);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &AddFolder, _, cx| {
+                if !this.busy() {
+                    this.prompt(true, true, cx, Self::add_paths);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExportSelected, _, cx| {
+                if let Some(i) = this.selected {
+                    this.ask_export(vec![i], cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExportAll, _, cx| {
+                let all = (0..this.photos.len()).collect();
+                this.ask_export(all, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleExportSettings, _, cx| {
+                this.show_sidebar = !this.show_sidebar;
+                crate::menu::set_menus(this.show_sidebar, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCrop, window, cx| {
+                if this.current().is_some() {
+                    this.toggle_crop(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBackground, _, cx| {
+                this.bg_bar = !this.bg_bar;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleOriginal, _, cx| {
+                this.show_before = !this.show_before;
+                this.ensure_full(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ResetEdits, _, cx| {
+                this.edit(cx, |e| *e = Edits::default());
+            }))
+            .on_action(cx.listener(|this, _: &ClearAll, _, cx| this.clear(cx)))
             // Crop drags are tracked on the whole window so they continue off the image.
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -3134,7 +3237,7 @@ impl Render for Zipix {
                         el.child(self.render_filmstrip(cx))
                     }),
             )
-            .child(self.render_settings(cx))
+            .when(self.show_sidebar, |el| el.child(self.render_settings(cx)))
     }
 }
 

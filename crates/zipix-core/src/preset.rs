@@ -173,8 +173,13 @@ pub fn find(name: &str) -> Option<Preset> {
         .find(|p| p.name.eq_ignore_ascii_case(name))
 }
 
-fn file() -> Option<PathBuf> {
+/// Where the user's presets are saved.
+pub fn user_presets_path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("zipix").join("presets.json"))
+}
+
+fn file() -> Option<PathBuf> {
+    user_presets_path()
 }
 
 /// The user's saved presets (in the zipix config folder, e.g.

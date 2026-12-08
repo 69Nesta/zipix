@@ -83,6 +83,11 @@ make run ARGS="~/Pictures/trip"   # open photos or folders right away
 3. Pick a preset on the right, or **Customize…** the settings; the preview and the size readout update live.
 4. Click **Export selected** or **Export all**, then pick the folder to export to (it opens in the photo's folder).
 
+Everything is also in the menu bar (File, Image, View…). **View → Export Settings** (⌥⌘S) hides
+or shows the panel on the right. **zipix → Settings…** (⌘,) opens the settings window: download
+or remove the background removal models, save or remove the remove.bg API key, and find the
+folders zipix keeps its files in.
+
 ### Command line
 
 `zipix export` does the same exports without opening a window, with the same presets:
@@ -97,6 +102,11 @@ zipix export --remove-bg ai --bg-quality fast *.jpg  # quicker AI cutout
 zipix export --bg-color ffffff product.jpg           # clear a white backdrop
 REMOVE_BG_API_KEY=… zipix export --remove-bg api a.jpg  # with remove.bg
 zipix presets                                        # list the presets, saved ones included
+zipix models                                         # background models: size, downloaded or not
+zipix models download fast                           # download one now (fast, best or all)
+zipix models remove all                              # delete them to free the space
+zipix api-key set <KEY>                              # save the remove.bg key (api-key remove deletes it)
+zipix settings                                       # models, key, and where everything is kept
 zipix --help                                         # every option
 ```
 
@@ -128,6 +138,14 @@ zipix-core = { git = "https://github.com/69Nesta/zipix" }
 | ⌘[ / ⌘] | Rotate left / right |
 | Enter or Esc | Leave the crop tool |
 | ⌫ / Delete | Remove the selected photo from the list (files are never deleted) |
+| ⌘O / ⇧⌘O | Add photos / a folder |
+| ⌘E / ⇧⌘E | Export the selected photo / all photos |
+| ⌘K | Crop tool |
+| ⌘B | Background removal bar |
+| ⇧⌘B | Show the original |
+| ⌘= / ⌘− / ⌘0 / ⌘1 | Zoom in / out / to fit / actual size |
+| ⌥⌘S | Show or hide the export settings |
+| ⌘, | Settings |
 
 ## Development
 
@@ -147,7 +165,9 @@ make screenshots  # retake the README screenshots (macOS, screen unlocked)
 | `crates/zipix-core/src/preset.rs` | Built-in presets, and saving the user's own. |
 | `src/app.rs` | The window: preview, crop tool, filmstrip, export settings. |
 | `src/picker.rs` | The export folder picker (opens in the photo's folder). |
-| `src/cli.rs` | The command-line mode (`zipix export`, `zipix presets`). |
+| `src/cli.rs` | The command-line mode (`zipix export`, `presets`, `models`, `api-key`, `settings`). |
+| `src/menu.rs` | The menu bar and app-wide actions (quit, hide, settings…). |
+| `src/settings_window.rs` | The settings window: models, remove.bg key, files. |
 | `crates/zipix-core/src/background.rs` | Background removal: plain color, AI model (tract), remove.bg. |
 | `src/main.rs` | App startup (or the command line) and Finder "Open With" handling. |
 | `examples/icon.rs` | Draws the app icon in code. |

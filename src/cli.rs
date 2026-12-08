@@ -22,6 +22,10 @@ Usage:
   zipix export [OPTIONS] <PHOTOS OR FOLDERS...>
                                          Export without opening a window
   zipix presets                          List the presets
+  zipix models [download|remove <fast|best|all>]
+                                         List, download or delete the background models
+  zipix api-key [set <KEY>|remove]       Show, save or delete the remove.bg API key
+  zipix settings                         Show where zipix keeps its models, key and presets
   zipix help | --help                    Show this help
   zipix --version                        Show the version
 
@@ -80,7 +84,9 @@ Examples:
 pub fn wants_cli(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
         // A photo or folder called "export" still opens in the app.
-        Some(cmd @ ("export" | "presets" | "help")) => !Path::new(cmd).exists(),
+        Some(cmd @ ("export" | "presets" | "models" | "api-key" | "settings" | "help")) => {
+            !Path::new(cmd).exists()
+        }
         Some("-h" | "--help" | "-V" | "--version") => true,
         _ => false,
     }
@@ -112,6 +118,12 @@ pub fn run(args: Vec<String>) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Some("models") => usage(models(&args.collect::<Vec<_>>())),
+        Some("api-key") => usage(api_key(&args.collect::<Vec<_>>())),
+        Some("settings") => {
+            settings();
+            ExitCode::SUCCESS
+        }
         Some("-V" | "--version") => {
             println!("zipix {VERSION}");
             ExitCode::SUCCESS
@@ -121,6 +133,187 @@ pub fn run(args: Vec<String>) -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+/// A usage error exits with 2, after the message.
+fn usage(result: Result<ExitCode, String>) -> ExitCode {
+    result.unwrap_or_else(|e| {
+        eprintln!("zipix: {e}\nRun `zipix --help` for the options.");
+        ExitCode::from(2)
+    })
+}
+
+/// `zipix models [download|remove <fast|best|all>]`
+fn models(args: &[String]) -> Result<ExitCode, String> {
+    let which = |name: Option<&String>| -> Result<Vec<AiModel>, String> {
+        match name.map(String::as_str) {
+            Some("all") => Ok(AiModel::ALL.to_vec()),
+            Some(n) => AiModel::from_name(n)
+                .map(|m| vec![m])
+                .ok_or_else(|| format!("unknown model `{n}`: use fast, best or all")),
+            None => Err("say which model: fast, best or all".into()),
+        }
+    };
+    match args.first().map(String::as_str) {
+        None | Some("list") => {
+            for m in AiModel::ALL {
+                let state = if background::model_ready(m) {
+                    "downloaded"
+                } else {
+                    "not downloaded"
+                };
+                println!(
+                    "{:<5} {:<13} {:>8}  {state}",
+                    m.name(),
+                    m.network(),
+                    human_size(m.bytes())
+                );
+            }
+            if let Some(dir) = background::models_dir() {
+                println!("\nFolder: {}", dir.display());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("download") => {
+            let mut code = ExitCode::SUCCESS;
+            for m in which(args.get(1))? {
+                if background::model_ready(m) {
+                    println!("{}: already downloaded", m.name());
+                    continue;
+                }
+                if !download(m) {
+                    code = ExitCode::FAILURE;
+                }
+            }
+            Ok(code)
+        }
+        Some("remove" | "rm" | "delete") => {
+            let mut code = ExitCode::SUCCESS;
+            for m in which(args.get(1))? {
+                match background::remove_model(m) {
+                    Ok(true) => println!("{}: removed ({})", m.name(), human_size(m.bytes())),
+                    Ok(false) => println!("{}: not downloaded", m.name()),
+                    Err(e) => {
+                        eprintln!("zipix: couldn't remove the {} model: {e}", m.name());
+                        code = ExitCode::FAILURE;
+                    }
+                }
+            }
+            Ok(code)
+        }
+        Some(other) => Err(format!(
+            "unknown `models` command `{other}`: use list, download or remove"
+        )),
+    }
+}
+
+/// Download a model, showing progress. Returns whether it worked.
+fn download(model: AiModel) -> bool {
+    eprintln!(
+        "Downloading the {} background model ({})…",
+        model.name(),
+        human_size(model.bytes())
+    );
+    let mut last = u64::MAX;
+    let result = background::download_model(model, &mut |done, total| {
+        let pct = done * 100 / total.max(1);
+        if pct != last {
+            last = pct;
+            eprint!("\r  {pct}% of {}", human_size(total));
+        }
+    });
+    eprintln!();
+    match result {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("zipix: {e}");
+            false
+        }
+    }
+}
+
+/// `zipix api-key [set <KEY>|remove]`
+fn api_key(args: &[String]) -> Result<ExitCode, String> {
+    let saved = |result: std::io::Result<()>, done: &str| match result {
+        Ok(()) => {
+            println!("{done}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("zipix: couldn't change the saved key: {e}");
+            ExitCode::FAILURE
+        }
+    };
+    match args.first().map(String::as_str) {
+        None | Some("show" | "status") => {
+            println!("{}", key_status());
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("set") => match args.get(1).map(|k| k.trim()) {
+            Some(key) if !key.is_empty() => Ok(saved(
+                background::store_api_key(key),
+                "remove.bg API key saved",
+            )),
+            _ => Err("give the key: zipix api-key set <KEY>".into()),
+        },
+        Some("remove" | "rm" | "delete") => Ok(saved(
+            background::store_api_key(""),
+            "remove.bg API key removed",
+        )),
+        Some(other) => Err(format!(
+            "unknown `api-key` command `{other}`: use set or remove"
+        )),
+    }
+}
+
+/// Where the remove.bg key comes from, with the key itself masked.
+fn key_status() -> String {
+    use background::KeySource;
+    match background::api_key_source() {
+        Some(KeySource::Env) => "remove.bg API key: from $REMOVE_BG_API_KEY".into(),
+        Some(KeySource::Saved) => format!(
+            "remove.bg API key: saved ({})",
+            mask_key(&background::stored_api_key().unwrap_or_default())
+        ),
+        None => "remove.bg API key: none (zipix api-key set <KEY>)".into(),
+    }
+}
+
+/// `abcd…wxyz`: enough to recognize a key without showing it.
+fn mask_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 8 {
+        return "•".repeat(chars.len());
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// `zipix settings`
+fn settings() {
+    println!("zipix {VERSION}\n");
+    println!("Background models:");
+    for m in AiModel::ALL {
+        let state = if background::model_ready(m) {
+            "downloaded"
+        } else {
+            "not downloaded"
+        };
+        println!(
+            "  {:<5} {:<13} {:>8}  {state}",
+            m.name(),
+            m.network(),
+            human_size(m.bytes())
+        );
+    }
+    println!("\n{}", key_status());
+    let saved = preset::all().iter().filter(|p| !p.builtin).count();
+    println!("Saved presets: {saved}\n");
+    let path = |p: Option<PathBuf>| p.map_or("-".into(), |p| p.display().to_string());
+    println!("Models folder:  {}", path(background::models_dir()));
+    println!("API key file:   {}", path(background::api_key_path()));
+    println!("Presets file:   {}", path(preset::user_presets_path()));
 }
 
 #[derive(Debug)]
@@ -378,21 +571,9 @@ fn export(job: &Job) -> ExitCode {
     }
     if let Some(Background::Ai(model)) = job.edits.background
         && !background::model_ready(model)
+        && !download(model)
     {
-        eprintln!("Downloading the background removal model (once)…");
-        let mut last = u64::MAX;
-        let result = background::download_model(model, &mut |done, total| {
-            let pct = done * 100 / total.max(1);
-            if pct != last {
-                last = pct;
-                eprint!("\r  {pct}% of {}", human_size(total));
-            }
-        });
-        eprintln!();
-        if let Err(e) = result {
-            eprintln!("zipix: {e}");
-            return ExitCode::FAILURE;
-        }
+        return ExitCode::FAILURE;
     }
 
     let failed = AtomicUsize::new(0);
@@ -575,10 +756,27 @@ mod tests {
     }
 
     #[test]
+    fn masks_keys() {
+        assert_eq!(mask_key("abcdefghijkl"), "abcd…ijkl");
+        assert_eq!(mask_key("short"), "•••••");
+    }
+
+    #[test]
+    fn rejects_unknown_models() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(models(&args(&["remove", "huge"])).is_err());
+        assert!(models(&args(&["download"])).is_err());
+        assert!(models(&args(&["frobnicate"])).is_err());
+        assert!(api_key(&args(&["set"])).is_err());
+    }
+
+    #[test]
     fn only_commands_start_the_cli() {
         let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         assert!(wants_cli(&args(&["export", "a.jpg"])));
         assert!(wants_cli(&args(&["--version"])));
+        assert!(wants_cli(&args(&["models"])));
+        assert!(wants_cli(&args(&["api-key", "remove"])));
         assert!(!wants_cli(&args(&["a.jpg"])));
         assert!(!wants_cli(&args(&[])));
     }

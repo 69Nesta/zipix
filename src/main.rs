@@ -2,7 +2,9 @@
 
 mod app;
 mod cli;
+mod menu;
 mod picker;
+mod settings_window;
 
 // The image engine lives in its own crate, usable without the UI.
 use zipix_core::{preset, resize};
@@ -40,14 +42,7 @@ fn main() -> std::process::ExitCode {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         app::bind_keys(cx);
-
-        // zipix has one window: closing it quits instead of leaving the app in the Dock.
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+        menu::init(cx);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let options = WindowOptions {
@@ -59,11 +54,21 @@ fn main() -> std::process::ExitCode {
             }),
             ..Default::default()
         };
-        let (_, view) = gpui_kit::open_window(options, cx, |window, cx| {
+        let (main_window, view) = gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| app::Zipix::new(initial.clone(), window, cx))
         })
         .expect("failed to open window");
+        cx.set_global(settings_window::Main(main_window, view.downgrade()));
         cx.activate(true);
+
+        // Closing the main window quits instead of leaving the app in the Dock.
+        let main_id = main_window.window_id();
+        cx.on_window_closed(move |cx, _| {
+            if !cx.windows().iter().any(|w| w.window_id() == main_id) {
+                cx.quit();
+            }
+        })
+        .detach();
 
         cx.spawn(async move |cx| {
             while let Ok(paths) = opened_rx.recv().await {
