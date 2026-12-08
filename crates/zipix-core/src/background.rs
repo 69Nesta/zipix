@@ -72,6 +72,29 @@ impl AiModel {
         }
     }
 
+    /// The name used on the command line: `fast` or `best`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Best => "best",
+        }
+    }
+
+    /// The model called `name` (`fast` or `best`, any case).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|m| m.name().eq_ignore_ascii_case(name))
+    }
+
+    /// The network behind it.
+    pub fn network(self) -> &'static str {
+        match self {
+            Self::Fast => "U²-Net small",
+            Self::Best => "ISNet",
+        }
+    }
+
     /// Download size in bytes.
     pub fn bytes(self) -> u64 {
         self.spec().bytes
@@ -287,14 +310,32 @@ fn agent() -> ureq::Agent {
 
 // ---- AI model ----------------------------------------------------------------
 
-/// Where a model is kept, e.g. `~/Library/Application Support/zipix/models/`.
+/// The folder the models are kept in, e.g. `~/Library/Application Support/zipix/models`.
+pub fn models_dir() -> Option<PathBuf> {
+    Some(dirs::data_local_dir()?.join("zipix").join("models"))
+}
+
+/// Where a model is kept, in [`models_dir`].
 pub fn model_path(model: AiModel) -> Option<PathBuf> {
-    Some(
-        dirs::data_local_dir()?
-            .join("zipix")
-            .join("models")
-            .join(model.spec().file),
-    )
+    Some(models_dir()?.join(model.spec().file))
+}
+
+/// Delete a downloaded model, and what's left of an unfinished download.
+/// Returns whether there was anything to delete. A model already loaded
+/// keeps working until the program ends.
+pub fn remove_model(model: AiModel) -> std::io::Result<bool> {
+    let Some(path) = model_path(model) else {
+        return Ok(false);
+    };
+    let mut removed = false;
+    for file in [path.with_extension("part"), path] {
+        match fs::remove_file(&file) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(removed)
 }
 
 /// The model has been downloaded.
@@ -521,6 +562,29 @@ fn no_feature(name: &str) -> Error {
 
 // ---- remove.bg ---------------------------------------------------------------
 
+/// Where [`store_api_key`] saves the remove.bg API key.
+pub fn api_key_path() -> Option<PathBuf> {
+    api_key_file()
+}
+
+/// Where the remove.bg key in use comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeySource {
+    /// The `REMOVE_BG_API_KEY` environment variable (it wins over a saved key).
+    Env,
+    /// The key saved with [`store_api_key`].
+    Saved,
+}
+
+/// Where the remove.bg key comes from when none is given in [`Options`].
+pub fn api_key_source() -> Option<KeySource> {
+    if std::env::var("REMOVE_BG_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
+        Some(KeySource::Env)
+    } else {
+        stored_api_key().map(|_| KeySource::Saved)
+    }
+}
+
 fn api_key_file() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("zipix").join("remove-bg-key"))
 }
@@ -677,6 +741,15 @@ mod tests {
                 Rgba([240 + n, 242, 238 + n, 255])
             }
         })
+    }
+
+    #[test]
+    fn model_names_round_trip() {
+        for m in AiModel::ALL {
+            assert_eq!(AiModel::from_name(m.name()), Some(m));
+        }
+        assert_eq!(AiModel::from_name("BEST"), Some(AiModel::Best));
+        assert_eq!(AiModel::from_name("huge"), None);
     }
 
     #[test]

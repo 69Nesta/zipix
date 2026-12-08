@@ -55,7 +55,10 @@ process("product.jpg".as_ref(), &Settings::default(), &edits)?; // saved as a tr
 zipix-core = { version = "0.2", features = ["ai", "api"] }
 ```
 
-`background::mask` and `background::remove` work in memory.
+`background::mask` and `background::remove` work in memory. Models are kept in
+`background::models_dir()`: `model_ready`, `download_model` and `remove_model` manage them.
+`store_api_key` saves a remove.bg key (an empty key deletes it) and `api_key_source` tells
+whether one is set.
 
 - `process` reads a file and writes the result; with no resize, no conversion and no edits it
   copies the file byte for byte, metadata included.
