@@ -3,14 +3,14 @@ members = ["crates/zipix-core"]
 
 [package]
 name = "zipix"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 
 [dependencies]
 # Decoding, edits, resizing, encoding and presets: everything but the UI.
-zipix-core = { version = "0.2.0", path = "crates/zipix-core", features = ["ai", "api"] }
+zipix-core = { version = "0.3.0", path = "crates/zipix-core", features = ["ai", "api"] }
 async-channel = "2"
 # Parallel export in the command-line mode; already used by `image`.
 rayon = "1"
