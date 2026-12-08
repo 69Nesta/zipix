@@ -182,12 +182,12 @@ make screenshots  # retake the README screenshots (macOS, screen unlocked)
 Bump `version` in `Cargo.toml`, commit, then push a matching tag:
 
 ```sh
-git tag v0.2.0 && git push origin v0.2.0
+git tag v0.3.0 && git push origin v0.3.0
 ```
 
 The Release workflow checks the tag matches `Cargo.toml`, runs `make check`, builds macOS (arm64 and
 x86_64 `.app`), Linux and Windows, and publishes them with checksums and generated notes. A tag with
-a dash (`v0.2.0-beta.1`) is published as a pre-release.
+a dash (`v0.3.0-beta.1`) is published as a pre-release.
 
 ### Notes and limitations
 

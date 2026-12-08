@@ -52,7 +52,7 @@ process("product.jpg".as_ref(), &Settings::default(), &edits)?; // saved as a tr
 | `Background::Api` | `api` | Uploads to [remove.bg](https://www.remove.bg); key from `Settings::background.api_key` or `REMOVE_BG_API_KEY` |
 
 ```toml
-zipix-core = { version = "0.2", features = ["ai", "api"] }
+zipix-core = { version = "0.3", features = ["ai", "api"] }
 ```
 
 `background::mask` and `background::remove` work in memory. Models are kept in
