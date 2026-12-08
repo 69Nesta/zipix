@@ -10,6 +10,7 @@ use rayon::prelude::*;
 
 use crate::preset;
 use crate::resize::{self, Edits, OutputFormat, Settings, SizeMode, human_size};
+use zipix_core::background::{self, AiModel, Background};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -50,6 +51,18 @@ Export options (start from a preset, then override any setting):
       --flip-h            Mirror horizontally
       --flip-v            Mirror vertically
 
+  Background removal (the photo is saved as PNG unless the format is PNG or WebP):
+      --remove-bg <HOW>   ai: a local model (downloaded once)
+                          color: a plain backdrop, cleared from the edges
+                          api: the remove.bg service (uploads each photo, uses credits)
+      --bg-quality <Q>    For ai: best (default, 170 MB model, about 1 s a photo)
+                          or fast (4.5 MB model, about 5 times faster, softer edges)
+      --bg-color <RRGGBB> Backdrop color for `color` (default: the edges' color)
+      --bg-tolerance <N>  How far from that color still counts, 0-255 (default 40)
+      --remove-bg-key <KEY>
+                          remove.bg API key (default: $REMOVE_BG_API_KEY, or the
+                          key saved in the app)
+
   Other:
   -j, --jobs <N>          Photos processed at once (default: all CPU cores)
 
@@ -60,6 +73,7 @@ Examples:
   zipix export -p Web ~/Pictures/trip
   zipix export --long-edge 1600 -f webp -o out *.jpg
   zipix export -p Email --max-kb 300 photo.png
+  zipix export --remove-bg ai --long-edge 1200 product.jpg
 ";
 
 /// Whether the arguments ask for the command-line mode rather than the app.
@@ -137,6 +151,11 @@ fn parse_export(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut max_kb: Option<Option<u32>> = None;
     let mut edits = Edits::default();
     let mut jobs = None;
+    let mut remove_bg = None;
+    let mut bg_color = None;
+    let mut bg_tolerance = None;
+    let mut bg_quality = None;
+    let mut api_key = None;
 
     while let Some(arg) = args.next() {
         // Accept both `--opt value` and `--opt=value`.
@@ -191,6 +210,24 @@ fn parse_export(args: impl Iterator<Item = String>) -> Result<Command, String> {
             },
             "--flip-h" => edits.flip_horizontal(),
             "--flip-v" => edits.flip_vertical(),
+            "--remove-bg" => {
+                remove_bg = Some(match value()?.to_ascii_lowercase().as_str() {
+                    "ai" => Background::Ai(AiModel::Best),
+                    "api" | "remove.bg" | "removebg" => Background::Api,
+                    "color" | "colour" => Background::AUTO_COLOR,
+                    v => return Err(format!("{flag} takes ai, color or api, not {v:?}")),
+                });
+            }
+            "--bg-quality" => {
+                bg_quality = Some(match value()?.to_ascii_lowercase().as_str() {
+                    "fast" => AiModel::Fast,
+                    "best" => AiModel::Best,
+                    v => return Err(format!("{flag} takes fast or best, not {v:?}")),
+                });
+            }
+            "--bg-color" => bg_color = Some(parse_color(&flag, &value()?)?),
+            "--bg-tolerance" => bg_tolerance = Some(number::<u8>(&flag, &value()?)?),
+            "--remove-bg-key" => api_key = Some(value()?),
             "-j" | "--jobs" => jobs = Some(number::<usize>(&flag, &value()?)?.max(1)),
             "--" => inputs.extend(args.by_ref().map(PathBuf::from)),
             f if f.starts_with('-') && f.len() > 1 => return Err(format!("unknown option {f}")),
@@ -204,6 +241,27 @@ fn parse_export(args: impl Iterator<Item = String>) -> Result<Command, String> {
         }
         size = Some(SizeMode::Fit { width, height });
     }
+
+    if bg_color.is_some() || bg_tolerance.is_some() {
+        match remove_bg {
+            None | Some(Background::Color { .. }) => {
+                remove_bg = Some(Background::Color {
+                    color: bg_color,
+                    tolerance: bg_tolerance.unwrap_or(Background::DEFAULT_TOLERANCE),
+                });
+            }
+            Some(_) => {
+                return Err("--bg-color and --bg-tolerance only apply to --remove-bg color".into());
+            }
+        }
+    }
+    if let Some(quality) = bg_quality {
+        match remove_bg {
+            Some(Background::Ai(_)) => remove_bg = Some(Background::Ai(quality)),
+            _ => return Err("--bg-quality only applies to --remove-bg ai".into()),
+        }
+    }
+    edits.background = remove_bg;
 
     let presets = preset::all();
     let preset = match &preset_name {
@@ -225,6 +283,10 @@ fn parse_export(args: impl Iterator<Item = String>) -> Result<Command, String> {
         max_bytes: max_kb.unwrap_or(v.max_kb).map(|kb| u64::from(kb) * 1024),
         out_dir,
         suffix: suffix.unwrap_or_else(|| preset.suffix.clone()),
+        background: background::Options {
+            api_key,
+            api_preview: false,
+        },
     };
 
     if inputs.is_empty() {
@@ -254,6 +316,17 @@ fn dims(flag: &str, v: &str) -> Result<(u32, u32), String> {
         return Err(format!("{flag} sizes must be above 0"));
     }
     Ok((w, h))
+}
+
+/// `RRGGBB` or `#RRGGBB`.
+fn parse_color(flag: &str, v: &str) -> Result<[u8; 3], String> {
+    let hex = v.trim().trim_start_matches('#');
+    let bad = || format!("{flag} expects a hex color like ffffff, not {v:?}");
+    if hex.len() != 6 || !hex.is_ascii() {
+        return Err(bad());
+    }
+    let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| bad());
+    Ok([channel(0)?, channel(2)?, channel(4)?])
 }
 
 fn parse_format(v: &str) -> Result<OutputFormat, String> {
@@ -302,6 +375,24 @@ fn export(job: &Job) -> ExitCode {
     if files.is_empty() {
         eprintln!("zipix: nothing to export");
         return ExitCode::FAILURE;
+    }
+    if let Some(Background::Ai(model)) = job.edits.background
+        && !background::model_ready(model)
+    {
+        eprintln!("Downloading the background removal model (once)…");
+        let mut last = u64::MAX;
+        let result = background::download_model(model, &mut |done, total| {
+            let pct = done * 100 / total.max(1);
+            if pct != last {
+                last = pct;
+                eprint!("\r  {pct}% of {}", human_size(total));
+            }
+        });
+        eprintln!();
+        if let Err(e) = result {
+            eprintln!("zipix: {e}");
+            return ExitCode::FAILURE;
+        }
     }
 
     let failed = AtomicUsize::new(0);
@@ -452,6 +543,25 @@ mod tests {
         assert_eq!(job.edits.quarter_turns, 3);
         let job = parse(&["-p", "email", "--no-max-kb", "a.jpg"]).unwrap();
         assert_eq!(job.settings.max_bytes, None);
+    }
+
+    #[test]
+    fn parses_background_removal() {
+        let job = parse(&["--remove-bg", "ai", "a.jpg"]).unwrap();
+        assert_eq!(job.edits.background, Some(Background::Ai(AiModel::Best)));
+        let job = parse(&["--remove-bg", "ai", "--bg-quality", "fast", "a.jpg"]).unwrap();
+        assert_eq!(job.edits.background, Some(Background::Ai(AiModel::Fast)));
+        assert!(parse(&["--bg-quality", "fast", "a.jpg"]).is_err());
+        let job = parse(&["--bg-color", "#00FF00", "--bg-tolerance", "60", "a.jpg"]).unwrap();
+        assert_eq!(
+            job.edits.background,
+            Some(Background::Color {
+                color: Some([0, 255, 0]),
+                tolerance: 60
+            })
+        );
+        assert!(parse(&["--remove-bg", "api", "--bg-color", "fff", "a.jpg"]).is_err());
+        assert!(parse(&["--remove-bg", "magic", "a.jpg"]).is_err());
     }
 
     #[test]

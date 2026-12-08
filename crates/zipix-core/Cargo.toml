@@ -1,6 +1,6 @@
 [package]
 name = "zipix-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Resize, crop, straighten and convert photos: the image engine of the zipix app, without its UI"
@@ -15,3 +15,18 @@ dirs = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "rayon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Background removal: "ai" runs a model on this machine (downloaded on first use),
+# "api" sends photos to remove.bg. Removing a plain color needs neither.
+tract-onnx = { version = "0.23", optional = true }
+# Lets tract use every core (about twice as fast).
+tract-linalg = { version = "0.23", features = ["multithread-mm"], optional = true }
+ureq = { version = "3", default-features = false, features = ["native-tls", "multipart"], optional = true }
+sha2 = { version = "0.10", optional = true }
+
+[features]
+ai = ["dep:tract-onnx", "dep:tract-linalg", "dep:ureq", "dep:sha2"]
+api = ["dep:ureq"]
+
+[[example]]
+name = "remove_bg"
+required-features = ["ai", "api"]
