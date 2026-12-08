@@ -4,9 +4,15 @@ The image engine of [zipix](https://github.com/69Nesta/zipix), without its UI: d
 rotate, flip, straighten and crop it, resize it, and encode it as JPEG, PNG, WebP, GIF or BMP,
 optionally under a maximum file size. It also has the app's export presets.
 
+```sh
+cargo add zipix-core
+```
+
+or in `Cargo.toml`:
+
 ```toml
 [dependencies]
-zipix-core = "0.1"
+zipix-core = "0.3"
 ```
 
 ```rust
