@@ -29,13 +29,27 @@
 //! assert_eq!(settings.suffix, "_web");
 //! ```
 //!
+//! Backgrounds can be removed too, by color, with a local AI model (`ai` feature)
+//! or with remove.bg (`api` feature):
+//!
+//! ```no_run
+//! use zipix_core::{Background, Edits, Settings, process};
+//!
+//! let edits = Edits { background: Some(Background::AUTO_COLOR), ..Edits::default() };
+//! // Saved as PNG (or WebP), with a transparent background.
+//! process("product.jpg".as_ref(), &Settings::default(), &edits)?;
+//! # Ok::<(), zipix_core::Error>(())
+//! ```
+//!
 //! To work in memory instead of on files, use [`decode`] and [`render`].
 //! [`process`] handles one photo at a time; run it on many threads (e.g. with
 //! `rayon`) for a batch.
 
+pub mod background;
 pub mod preset;
 pub mod resize;
 
+pub use background::Background;
 pub use preset::Preset;
 pub use resize::{
     Crop, Edits, Error, Outcome, OutputFormat, Rendered, Settings, SizeMode, decode, process,

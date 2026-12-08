@@ -23,6 +23,11 @@
   - **crop tool** with draggable edges and corners, a rule-of-thirds grid and aspect presets
     (Free, Original, 1:1, 4:3, 3:2, 16:9)
   - **straighten** by any angle (±45°); the image zooms just enough to never show empty corners
+  - **remove the background**, three ways: **AI** (a model that runs on your computer,
+    downloaded once; **Best** quality is a 170 MB model taking about a second per photo, **Fast**
+    a 4.5 MB one about 5 times quicker with softer edges), **Color** (clears a plain backdrop from the edges, with a
+    tolerance slider) or **remove.bg** (their online service, with your API key: previews are
+    free, each export uses a credit). JPEG photos are then saved as PNG to keep the transparency.
   - **Apply to all** copies one photo's edits to every photo
 - **Presets**: by default zipix changes nothing (the **Original** preset: no resize, same
   format, and unedited photos are copied byte for byte, metadata included). One click picks
@@ -87,6 +92,10 @@ zipix export -p Web ~/Pictures/trip                  # a whole folder, Web prese
 zipix export --long-edge 1600 -f webp -o out *.jpg   # custom size and format
 zipix export -p Email --max-kb 300 photo.png         # a preset, with one setting changed
 zipix export --crop 1080x1350 --rotate 90 photo.jpg  # exact size, rotated first
+zipix export --remove-bg ai -o cutouts *.jpg         # transparent PNGs, AI cutout
+zipix export --remove-bg ai --bg-quality fast *.jpg  # quicker AI cutout
+zipix export --bg-color ffffff product.jpg           # clear a white backdrop
+REMOVE_BG_API_KEY=… zipix export --remove-bg api a.jpg  # with remove.bg
 zipix presets                                        # list the presets, saved ones included
 zipix --help                                         # every option
 ```
@@ -139,6 +148,7 @@ make screenshots  # retake the README screenshots (macOS, screen unlocked)
 | `src/app.rs` | The window: preview, crop tool, filmstrip, export settings. |
 | `src/picker.rs` | The export folder picker (opens in the photo's folder). |
 | `src/cli.rs` | The command-line mode (`zipix export`, `zipix presets`). |
+| `crates/zipix-core/src/background.rs` | Background removal: plain color, AI model (tract), remove.bg. |
 | `src/main.rs` | App startup (or the command line) and Finder "Open With" handling. |
 | `examples/icon.rs` | Draws the app icon in code. |
 | `examples/demo_photos.rs` | Generates the demo landscapes used in the screenshots. |
@@ -161,6 +171,11 @@ a dash (`v0.2.0-beta.1`) is published as a pre-release.
 
 ### Notes and limitations
 
+- The AI models are [ISNet](https://github.com/xuebinqin/DIS) (Best) and
+  [U²-Net small](https://github.com/xuebinqin/U-2-Net) (Fast), both Apache-2.0, as published by
+  [rembg](https://github.com/danielgatis/rembg). Each is downloaded on first use, checked against
+  its SHA-256, and kept in `~/Library/Application Support/zipix/models` (or your system's local
+  data folder). A remove.bg key saved in the app is kept in the zipix config folder.
 - WebP is written lossless (the `image` crate has no lossy WebP encoder).
 - Animated GIFs are exported as their first frame.
 - Edits live in memory: they are not saved when you quit.

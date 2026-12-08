@@ -10,7 +10,7 @@ license = "MIT"
 
 [dependencies]
 # Decoding, edits, resizing, encoding and presets: everything but the UI.
-zipix-core = { version = "0.1.0", path = "crates/zipix-core" }
+zipix-core = { version = "0.2.0", path = "crates/zipix-core", features = ["ai", "api"] }
 async-channel = "2"
 # Parallel export in the command-line mode; already used by `image`.
 rayon = "1"

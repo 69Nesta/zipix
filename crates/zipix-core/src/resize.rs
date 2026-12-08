@@ -12,6 +12,8 @@ use image::codecs::webp::WebPEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, ImageReader};
 
+use crate::background::{self, Background};
+
 /// File extensions accepted as input.
 pub const INPUT_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 
@@ -136,7 +138,8 @@ impl Crop {
 /// Straightening range, in degrees either way.
 pub const MAX_ANGLE: f32 = 45.0;
 
-/// Per-photo edits, applied before resizing: rotate, flip, straighten, then crop.
+/// Per-photo edits, applied before resizing: remove the background, rotate,
+/// flip, straighten, then crop.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Edits {
     /// Clockwise quarter turns, 0..=3.
@@ -147,6 +150,9 @@ pub struct Edits {
     /// The image is zoomed so the rotated picture still fills the frame.
     pub angle: f32,
     pub crop: Option<Crop>,
+    /// Make the background transparent (see [`background`]). Done by
+    /// [`render`] and [`process`]; [`Edits::apply`] only changes geometry.
+    pub background: Option<Background>,
 }
 
 impl Edits {
@@ -156,6 +162,16 @@ impl Edits {
             && !self.flip_v
             && !self.is_straightened()
             && self.crop.is_none_or(Crop::is_full)
+            && self.background.is_none()
+    }
+
+    /// No rotation, flip, straightening or crop (the background may be removed).
+    pub fn keeps_geometry(&self) -> bool {
+        Self {
+            background: None,
+            ..*self
+        }
+        .is_identity()
     }
 
     pub fn is_straightened(&self) -> bool {
@@ -221,7 +237,7 @@ impl Edits {
 
     /// Rotate, flip and crop.
     pub fn apply<'a>(&self, img: &'a DynamicImage) -> Cow<'a, DynamicImage> {
-        if self.is_identity() {
+        if self.keeps_geometry() {
             return Cow::Borrowed(img);
         }
         let oriented = self.orient(img);
@@ -321,6 +337,8 @@ pub struct Settings {
     pub out_dir: Option<PathBuf>,
     /// Appended to the file stem, e.g. `_small`.
     pub suffix: String,
+    /// What removing a background needs (the remove.bg API key).
+    pub background: background::Options,
 }
 
 impl Settings {
@@ -330,6 +348,17 @@ impl Settings {
         self.size == SizeMode::Original
             && self.format == OutputFormat::SameAsInput
             && self.max_bytes.is_none()
+    }
+
+    /// The format written for an input in `input` format. A photo whose
+    /// background is removed is saved as PNG unless the format keeps transparency.
+    pub fn output_format(&self, input: ImageFormat, edits: &Edits) -> ImageFormat {
+        let format = self.format.resolve(input);
+        if edits.background.is_some() && !background::supports_transparency(format) {
+            ImageFormat::Png
+        } else {
+            format
+        }
     }
 }
 
@@ -346,6 +375,7 @@ impl Default for Settings {
             max_bytes: None,
             out_dir: None,
             suffix: String::new(),
+            background: background::Options::default(),
         }
     }
 }
@@ -365,6 +395,8 @@ pub enum Error {
     Io(std::io::Error),
     Image(image::ImageError),
     SameFile,
+    /// Removing the background failed (model download, remove.bg…).
+    Background(String),
 }
 
 impl fmt::Display for Error {
@@ -372,6 +404,7 @@ impl fmt::Display for Error {
         match self {
             Self::Io(e) => write!(f, "{e}"),
             Self::Image(e) => write!(f, "{e}"),
+            Self::Background(e) => f.write_str(e),
             Self::SameFile => {
                 f.write_str("output would overwrite the input; set a suffix or another folder")
             }
@@ -466,8 +499,12 @@ fn encode(img: &DynamicImage, format: ImageFormat, quality: u8) -> Result<Vec<u8
             DynamicImage::ImageRgb8(img.to_rgb8()).write_with_encoder(enc)?;
         }
         ImageFormat::Png => {
-            let enc =
-                PngEncoder::new_with_quality(&mut buf, CompressionType::Best, PngFilter::Adaptive);
+            // "Best" is about 3.5 times slower for files only ~6% smaller.
+            let enc = PngEncoder::new_with_quality(
+                &mut buf,
+                CompressionType::Default,
+                PngFilter::Adaptive,
+            );
             img.write_with_encoder(enc)?;
         }
         ImageFormat::WebP => {
@@ -583,9 +620,27 @@ pub fn render(
     settings: &Settings,
     edits: &Edits,
 ) -> Result<Rendered, Error> {
+    match edits.background {
+        Some(method) => {
+            let cutout = background::remove(img, method, &settings.background)?;
+            render_cutout(&cutout, in_format, settings, edits)
+        }
+        None => render_cutout(img, in_format, settings, edits),
+    }
+}
+
+/// Like [`render`], for an image whose background was already removed when
+/// `edits.background` is set (e.g. with [`background::remove`], to reuse it
+/// while other settings change).
+pub fn render_cutout(
+    img: &DynamicImage,
+    in_format: ImageFormat,
+    settings: &Settings,
+    edits: &Edits,
+) -> Result<Rendered, Error> {
     let img = edits.apply(img);
     let img = img.as_ref();
-    let format = settings.format.resolve(in_format);
+    let format = settings.output_format(in_format, edits);
     let dims = target_dims(
         img.width(),
         img.height(),
@@ -633,7 +688,7 @@ pub fn process(input: &Path, settings: &Settings, edits: &Edits) -> Result<Outco
         return copy_unchanged(input, settings);
     }
     let (img, in_format) = decode(input)?;
-    let output = output_path(input, settings.format.resolve(in_format), settings);
+    let output = output_path(input, settings.output_format(in_format, edits), settings);
     if output.canonicalize().ok().as_deref() == input.canonicalize().ok().as_deref() {
         return Err(Error::SameFile);
     }

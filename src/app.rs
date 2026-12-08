@@ -12,7 +12,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use image::{DynamicImage, ImageFormat};
@@ -20,6 +22,7 @@ use image::{DynamicImage, ImageFormat};
 use crate::picker;
 use crate::preset::{self, Preset, Values};
 use crate::resize::{self, Crop, Edits, MAX_ANGLE, OutputFormat, Settings, SizeMode, human_size};
+use zipix_core::background::{self, AiModel, Background};
 
 /// Longest side of the on-screen preview (sharp on 2x displays).
 const PREVIEW_MAX: u32 = 2048;
@@ -200,6 +203,8 @@ struct Photo {
     meta: Option<Meta>,
     load_error: Option<String>,
     edits: Edits,
+    /// The thumbnail source with its background removed, and how.
+    thumb_cutout: Option<(Background, Arc<DynamicImage>)>,
     status: Status,
 }
 
@@ -222,6 +227,16 @@ struct Source {
     display: Arc<DynamicImage>,
     format: ImageFormat,
     before: Arc<RenderImage>,
+    /// The original with its background removed, kept while other settings change.
+    cutout: Option<Cutout>,
+}
+
+#[derive(Clone)]
+struct Cutout {
+    method: Background,
+    image: Arc<DynamicImage>,
+    /// Screen-sized copy.
+    display: Arc<DynamicImage>,
 }
 
 struct Rendered {
@@ -277,6 +292,20 @@ pub struct Zipix {
     /// Straightening angle, shown in crop mode.
     straighten: Entity<SliderState>,
 
+    /// Show the background removal bar.
+    bg_bar: bool,
+    /// Tolerance of the plain-color background removal.
+    bg_tolerance: Entity<SliderState>,
+    /// remove.bg API key.
+    api_key: Entity<InputState>,
+    /// Bytes received and total, while the AI model downloads.
+    model_download: Option<(u64, u64)>,
+    /// The AI quality used when choosing AI.
+    ai_model: AiModel,
+    /// The preview being rendered includes removing the background (the slow part).
+    removing_bg: bool,
+    bg_notice: Option<String>,
+
     /// Built-in presets first, then the user's.
     presets: Vec<Preset>,
     /// Show every export setting, not just the preset list.
@@ -328,7 +357,36 @@ impl Zipix {
                 .default_value(0.0)
         });
 
+        let bg_tolerance = cx.new(|_| {
+            SliderState::new()
+                .min(1.0)
+                .max(150.0)
+                .step(1.0)
+                .default_value(f32::from(Background::DEFAULT_TOLERANCE))
+        });
+        let api_key = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("remove.bg API key")
+                .default_value(background::stored_api_key().unwrap_or_default())
+        });
+
         let mut subs = Vec::new();
+        subs.push(
+            cx.subscribe(&bg_tolerance, |this, _, ev: &SliderEvent, cx| {
+                let (SliderEvent::Change(v) | SliderEvent::Release(v)) = ev;
+                let Some(i) = this.selected else { return };
+                // The slider's range is 1..=150, well within u8.
+                let tolerance = v.end().round().clamp(1.0, 150.0) as u8;
+                if let Some(Background::Color { tolerance: t, .. }) =
+                    &mut this.photos[i].edits.background
+                    && *t != tolerance
+                {
+                    *t = tolerance;
+                    this.refresh_preview(true, cx);
+                }
+                cx.notify();
+            }),
+        );
         subs.push(cx.subscribe(&straighten, |this, _, ev: &SliderEvent, cx| {
             let (SliderEvent::Change(v) | SliderEvent::Release(v)) = ev;
             let Some(i) = this.selected.filter(|_| this.crop_mode) else {
@@ -389,6 +447,13 @@ impl Zipix {
             percent,
             quality,
             straighten,
+            bg_bar: false,
+            bg_tolerance,
+            api_key,
+            model_download: None,
+            ai_model: AiModel::default(),
+            removing_bg: false,
+            bg_notice: None,
             presets: preset::all(),
             show_custom: false,
             preset_name,
@@ -434,6 +499,22 @@ impl Zipix {
                 self.update_thumb(2);
                 self.refresh_preview(false, cx);
             }
+            "background" => {
+                // A photo named like "mug…" if there is one, with the AI method.
+                let i = self
+                    .photos
+                    .iter()
+                    .position(|p| {
+                        p.path
+                            .file_name()
+                            .is_some_and(|n| n.to_string_lossy().starts_with("mug"))
+                    })
+                    .unwrap_or(0);
+                self.select(i, cx);
+                self.bg_bar = true;
+                self.photos[i].edits.background = Some(Background::Ai(self.ai_model));
+                self.refresh_preview(false, cx);
+            }
             "export" => {
                 if let Some(web) = web {
                     self.apply_preset(web, window, cx);
@@ -476,6 +557,7 @@ impl Zipix {
                 meta: None,
                 load_error: None,
                 edits: Edits::default(),
+                thumb_cutout: None,
                 status: Status::Idle,
             });
             self.load_thumbnail(path, cx);
@@ -542,7 +624,12 @@ impl Zipix {
         let Some(photo) = self.photos.get_mut(i) else {
             return;
         };
-        if let Some(src) = &photo.thumb_src {
+        // The background shows as removed once the preview has computed it.
+        let src = match (&photo.thumb_cutout, photo.edits.background) {
+            (Some((method, cut)), Some(want)) if *method == want => Some(cut),
+            _ => photo.thumb_src.as_ref(),
+        };
+        if let Some(src) = src {
             let new = to_render_image(&photo.edits.apply(src));
             self.garbage.extend(photo.thumb.replace(new));
         }
@@ -843,9 +930,25 @@ impl Zipix {
         self.preview.error = None;
         self.preview.busy = true;
         cx.notify();
+        if let Some(Background::Ai(model)) = edits.background
+            && !background::model_ready(model)
+        {
+            // The preview is refreshed once the model is there.
+            self.download_model(model, cx);
+            return;
+        }
 
         let cached = self.source.clone().filter(|s| s.path == path);
-        let settings = self.settings(cx);
+        // Only a new method (or photo) recomputes the cutout; other changes reuse it.
+        self.removing_bg = edits.background.is_some_and(|method| {
+            cached
+                .as_ref()
+                .and_then(|s| s.cutout.as_ref())
+                .is_none_or(|c| c.method != method)
+        });
+        let mut settings = self.settings(cx);
+        // remove.bg previews are free; only exports use credits.
+        settings.background.api_preview = true;
         let oriented_only = self.crop_mode;
         let wait = if oriented_only {
             CROP_DEBOUNCE
@@ -875,6 +978,7 @@ impl Zipix {
                     return;
                 }
                 this.preview.busy = false;
+                this.removing_bg = false;
                 match result {
                     Ok(r) => {
                         if this
@@ -893,6 +997,20 @@ impl Zipix {
                         if let Some(info) = r.info {
                             this.preview.info = Some(info);
                         }
+                        if let Some(c) = &r.source.cutout
+                            && let Some(i) =
+                                this.photos.iter().position(|p| p.path == r.source.path)
+                        {
+                            let stale = this.photos[i]
+                                .thumb_cutout
+                                .as_ref()
+                                .is_none_or(|(m, _)| *m != c.method);
+                            if stale {
+                                let small = c.display.thumbnail(THUMB_MAX, THUMB_MAX);
+                                this.photos[i].thumb_cutout = Some((c.method, Arc::new(small)));
+                                this.update_thumb(i);
+                            }
+                        }
                         this.source = Some(r.source);
                     }
                     Err(e) => this.preview.error = Some(e),
@@ -902,6 +1020,103 @@ impl Zipix {
             .ok();
         })
         .detach();
+    }
+
+    // ---- background removal ------------------------------------------------------
+
+    /// Download the AI model in the background, showing progress, then refresh the preview.
+    fn download_model(&mut self, model: AiModel, cx: &mut Context<Self>) {
+        if self.model_download.is_some() {
+            return;
+        }
+        self.model_download = Some((0, model.bytes()));
+        self.bg_notice = None;
+        let (tx, rx) = async_channel::unbounded::<(u64, u64)>();
+        cx.spawn(async move |this, cx| {
+            let task = cx.background_spawn(async move {
+                let mut last = u64::MAX;
+                background::download_model(model, &mut |done, total| {
+                    let pct = done * 100 / total.max(1);
+                    if pct != last {
+                        last = pct;
+                        // Only fails once the window is gone.
+                        let _ = tx.try_send((done, total));
+                    }
+                })
+                .map_err(|e| e.to_string())
+            });
+            // The channel closes when the download ends.
+            while let Ok(progress) = rx.recv().await {
+                this.update(cx, |this, cx| {
+                    this.model_download = Some(progress);
+                    cx.notify();
+                })
+                .ok();
+            }
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.model_download = None;
+                match result {
+                    Ok(_) => this.refresh_preview(false, cx),
+                    Err(e) => {
+                        this.preview.busy = false;
+                        this.removing_bg = false;
+                        this.preview.error = Some(e);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_background(&mut self, index: usize, cx: &mut Context<Self>) {
+        // The slider's range is 1..=150, well within u8.
+        let tolerance = self
+            .bg_tolerance
+            .read(cx)
+            .value()
+            .end()
+            .round()
+            .clamp(1.0, 150.0) as u8;
+        let method = match index {
+            1 => Some(Background::Color {
+                color: None,
+                tolerance,
+            }),
+            2 => Some(Background::Ai(self.ai_model)),
+            3 => Some(Background::Api),
+            _ => None,
+        };
+        self.bg_notice = None;
+        self.edit(cx, |e| e.background = method);
+    }
+
+    fn set_ai_model(&mut self, index: usize, cx: &mut Context<Self>) {
+        let model = AiModel::ALL.get(index).copied().unwrap_or_default();
+        self.ai_model = model;
+        self.edit(cx, |e| {
+            if let Some(Background::Ai(m)) = &mut e.background {
+                *m = model;
+            }
+        });
+    }
+
+    fn save_api_key(&mut self, cx: &mut Context<Self>) {
+        let key = self.api_key.read(cx).value().trim().to_owned();
+        self.bg_notice = Some(match background::store_api_key(&key) {
+            Ok(()) if key.is_empty() => "Key removed".to_owned(),
+            Ok(()) => "Key saved".to_owned(),
+            Err(e) => format!("Couldn't save the key: {e}"),
+        });
+        if self
+            .current()
+            .is_some_and(|p| p.edits.background == Some(Background::Api))
+        {
+            self.refresh_preview(false, cx);
+        }
+        cx.notify();
     }
 
     // ---- settings & export -----------------------------------------------------
@@ -954,6 +1169,11 @@ impl Zipix {
             // Chosen when exporting.
             out_dir: None,
             suffix: self.suffix.read(cx).value().trim().to_owned(),
+            background: background::Options {
+                api_key: Some(self.api_key.read(cx).value().trim().to_owned())
+                    .filter(|k| !k.is_empty()),
+                api_preview: false,
+            },
         }
     }
 
@@ -1334,6 +1554,23 @@ impl Zipix {
             cx,
             Self::toggle_crop,
         ))
+        .child({
+            let button = self.tool(
+                "background",
+                "Background",
+                "Remove the background",
+                cx,
+                |this, _, cx| {
+                    this.bg_bar = !this.bg_bar;
+                    cx.notify();
+                },
+            );
+            if self.bg_bar || photo.edits.background.is_some() {
+                button.selected(true)
+            } else {
+                button
+            }
+        })
         .when(edited, |el| {
             el.child(self.tool(
                 "reset",
@@ -1363,6 +1600,141 @@ impl Zipix {
         })
         .child(div().w(px(8.)))
         .child(before_after)
+    }
+
+    /// What the background removal is busy with for this photo, if anything.
+    fn background_status(&self, photo: &Photo) -> Option<String> {
+        let method = photo.edits.background?;
+        if let Some((done, total)) = self.model_download {
+            return Some(format!(
+                "Downloading the AI model (once)… {}%",
+                done * 100 / total.max(1)
+            ));
+        }
+        (self.removing_bg && self.preview.busy).then(|| match method {
+            Background::Ai(AiModel::Fast) => "Removing the background with AI (fast)…".to_owned(),
+            Background::Ai(AiModel::Best) => "Removing the background with AI…".to_owned(),
+            Background::Api => "Removing the background with remove.bg…".to_owned(),
+            Background::Color { .. } => "Removing the background…".to_owned(),
+        })
+    }
+
+    /// Background removal: the method, and its setting or status.
+    fn render_background_bar(&self, photo: &Photo, cx: &mut Context<Self>) -> Div {
+        let (muted, border, danger) = (
+            cx.theme().muted_foreground,
+            cx.theme().border,
+            cx.theme().danger,
+        );
+        let method = photo.edits.background;
+        let active = match method {
+            None => 0,
+            Some(Background::Color { .. }) => 1,
+            Some(Background::Ai(_)) => 2,
+            Some(Background::Api) => 3,
+        };
+        let labels: Vec<SharedString> = ["Keep", "Color", "AI", "remove.bg"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let bar = h_flex()
+            .px_4()
+            .py_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(border)
+            .child(div().text_sm().text_color(muted).child("Background"))
+            .child(self.segmented(
+                "bg-method",
+                &labels,
+                active,
+                self.busy(),
+                cx,
+                Self::set_background,
+            ))
+            .child(div().w(px(12.)));
+
+        let hint = |text: String| div().text_sm().text_color(muted).truncate().child(text);
+        let bar = match method {
+            None => bar.child(hint(
+                "Makes the background transparent; JPEG photos are saved as PNG".into(),
+            )),
+            Some(Background::Color { tolerance, .. }) => bar
+                .child(div().text_sm().text_color(muted).child("Tolerance"))
+                .child(
+                    div()
+                        .w(px(160.))
+                        .h(px(20.))
+                        .flex_none()
+                        .child(Slider::new(&self.bg_tolerance)),
+                )
+                .child(div().w(px(32.)).text_sm().child(tolerance.to_string()))
+                .child(hint("Clears the edges' color, for plain backdrops".into())),
+            Some(Background::Ai(model)) => {
+                let qualities: Vec<SharedString> =
+                    AiModel::ALL.iter().map(|m| m.label().into()).collect();
+                let active = AiModel::ALL.iter().position(|m| *m == model).unwrap_or(1);
+                bar.child(div().text_sm().text_color(muted).child("Quality"))
+                    .child(self.segmented(
+                        "ai-model",
+                        &qualities,
+                        active,
+                        self.busy(),
+                        cx,
+                        Self::set_ai_model,
+                    ))
+                    .child(hint(match (self.model_download, model) {
+                        (Some((done, total)), _) => format!(
+                            "Downloading the model (once): {}% of {}",
+                            done * 100 / total.max(1),
+                            human_size(total)
+                        ),
+                        (None, AiModel::Fast) => {
+                            "Quick, softer around fine details; runs on this computer".into()
+                        }
+                        (None, AiModel::Best) => {
+                            "Most precise edges; about a second per photo on this computer".into()
+                        }
+                    }))
+            }
+            Some(Background::Api) => bar
+                .child(
+                    div()
+                        .w(px(260.))
+                        .flex_none()
+                        .child(Input::new(&self.api_key).small()),
+                )
+                .child(
+                    Button::new("save-key")
+                        .small()
+                        .outline()
+                        .label("Save key")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_api_key(cx))),
+                )
+                .child(hint(
+                    "Uploads the photo; previews are free, each export uses a credit".into(),
+                )),
+        };
+        let working = self.background_status(photo);
+        bar.child(div().flex_1())
+            .when_some(working, |el, text| {
+                el.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_none()
+                        .text_sm()
+                        .child(Spinner::new().small())
+                        .child(text),
+                )
+            })
+            .when_some(self.bg_notice.clone(), |el, notice| {
+                let color = if notice.starts_with("Couldn't") {
+                    danger
+                } else {
+                    muted
+                };
+                el.child(div().text_sm().text_color(color).child(notice))
+            })
     }
 
     /// The crop tool: the uncropped image with a draggable frame.
@@ -1577,7 +1949,9 @@ impl Zipix {
                 self.preview.after.clone()
             }
             .or_else(|| photo.thumb.clone());
+            let working = self.background_status(photo).filter(|_| !self.show_before);
             div()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .p_6()
@@ -1588,6 +1962,30 @@ impl Zipix {
                 .map(|el| match shown {
                     Some(image) => el.child(img(image).size_full().object_fit(ObjectFit::Contain)),
                     None => el.child(Spinner::new()),
+                })
+                // While the model works, a badge over the image says so.
+                .when_some(working, |el, text| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(hsla(0., 0., 0., 0.35))
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .px_5()
+                                    .py_3()
+                                    .rounded_lg()
+                                    .bg(hsla(0., 0., 0.12, 0.92))
+                                    .border_1()
+                                    .border_color(border)
+                                    .child(Spinner::new())
+                                    .child(div().font_weight(FontWeight::MEDIUM).child(text)),
+                            ),
+                    )
                 })
                 .into_any_element()
         };
@@ -1690,6 +2088,9 @@ impl Zipix {
             .flex_1()
             .min_h_0()
             .child(toolbar)
+            .when(self.bg_bar && !self.crop_mode, |el| {
+                el.child(self.render_background_bar(photo, cx))
+            })
             .child(canvas)
             .child(
                 h_flex()
@@ -2327,7 +2728,7 @@ fn render_preview(
     edits: &Edits,
     oriented_only: bool,
 ) -> Result<Rendered, String> {
-    let source = match cached {
+    let mut source = match cached {
         Some(s) => s,
         None => {
             let (image, format) = resize::decode(&path).map_err(|e| e.to_string())?;
@@ -2339,10 +2740,32 @@ fn render_preview(
                 display: Arc::new(display),
                 format,
                 before,
+                cutout: None,
             }
         }
     };
-    let oriented = to_render_image(&edits.orient(&source.display));
+    // Removing a background is slow (AI, remove.bg): reuse it while nothing else about it changes.
+    source.cutout = match edits.background {
+        None => None,
+        Some(method) => match source.cutout.take().filter(|c| c.method == method) {
+            Some(c) => Some(c),
+            None => {
+                let image = background::remove(&source.image, method, &settings.background)
+                    .map_err(|e| e.to_string())?;
+                let display = fit(&image, PREVIEW_MAX);
+                Some(Cutout {
+                    method,
+                    image: Arc::new(image),
+                    display: Arc::new(display),
+                })
+            }
+        },
+    };
+    let (image, display) = match &source.cutout {
+        Some(c) => (c.image.clone(), c.display.clone()),
+        None => (source.image.clone(), source.display.clone()),
+    };
+    let oriented = to_render_image(&edits.orient(&display));
     if oriented_only {
         return Ok(Rendered {
             source,
@@ -2371,7 +2794,7 @@ fn render_preview(
         });
     }
     let rendered =
-        resize::render(&source.image, source.format, settings, edits).map_err(|e| e.to_string())?;
+        resize::render_cutout(&image, source.format, settings, edits).map_err(|e| e.to_string())?;
     // For lossy output, show the re-decoded file so compression artifacts are visible.
     let shown = if rendered.format == ImageFormat::Jpeg {
         image::load_from_memory(&rendered.data).map_err(|e| e.to_string())?

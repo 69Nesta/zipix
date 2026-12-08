@@ -34,6 +34,29 @@ plus any the user saved in the app):
 let settings = zipix_core::preset::find("Instagram 4:5").unwrap().settings();
 ```
 
+### Background removal
+
+```rust
+use zipix_core::background::AiModel;
+use zipix_core::{Background, Edits, Settings, process};
+
+let edits = Edits { background: Some(Background::Ai(AiModel::Best)), ..Edits::default() };
+process("product.jpg".as_ref(), &Settings::default(), &edits)?; // saved as a transparent PNG
+```
+
+| Method | Feature | What it does |
+| --- | --- | --- |
+| `Background::Color { color, tolerance }` | none | Clears a plain backdrop from the edges inward |
+| `Background::Ai(AiModel::Best)` | `ai` | Runs ISNet locally with [tract](https://github.com/sonos/tract) (pure Rust), on all cores: about 1 s a photo. 170 MB model, downloaded on first use (`background::download_model` reports progress) |
+| `Background::Ai(AiModel::Fast)` | `ai` | U²-Net small: about 5 times faster, softer edges, 4.5 MB model |
+| `Background::Api` | `api` | Uploads to [remove.bg](https://www.remove.bg); key from `Settings::background.api_key` or `REMOVE_BG_API_KEY` |
+
+```toml
+zipix-core = { version = "0.2", features = ["ai", "api"] }
+```
+
+`background::mask` and `background::remove` work in memory.
+
 - `process` reads a file and writes the result; with no resize, no conversion and no edits it
   copies the file byte for byte, metadata included.
 - `decode` and `render` work in memory, without writing anything.

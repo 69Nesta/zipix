@@ -68,6 +68,7 @@ impl Preset {
             max_bytes: v.max_kb.map(|kb| u64::from(kb) * 1024),
             out_dir: None,
             suffix: self.suffix.clone(),
+            background: crate::background::Options::default(),
         }
     }
 
