@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use image::imageops::FilterType;
 use image::{DynamicImage, GrayImage, ImageFormat, Luma, RgbaImage};
 
+use crate::mask::{self, Connectivity};
 use crate::resize::Error;
 
 /// How to find the background.
@@ -245,36 +246,13 @@ fn color_mask(img: &RgbaImage, color: [u8; 3], tolerance: u8) -> GrayImage {
     // Flood fill from the edges: only background connected to them is removed,
     // so the same color inside the subject stays.
     let mut background = vec![false; wu * hu];
-    let mut stack: Vec<usize> = Vec::new();
-    let seed = |i: usize, background: &mut [bool], stack: &mut Vec<usize>| {
-        if !background[i] && dist[i] <= tol {
-            background[i] = true;
-            stack.push(i);
+    mask::flood(w, h, Connectivity::Four, mask::edge_pixels(w, h), |i| {
+        if background[i] || dist[i] > tol {
+            return false;
         }
-    };
-    for x in 0..wu {
-        seed(x, &mut background, &mut stack);
-        seed((hu - 1) * wu + x, &mut background, &mut stack);
-    }
-    for y in 0..hu {
-        seed(y * wu, &mut background, &mut stack);
-        seed(y * wu + wu - 1, &mut background, &mut stack);
-    }
-    while let Some(i) = stack.pop() {
-        let (x, y) = (i % wu, i / wu);
-        if x > 0 {
-            seed(i - 1, &mut background, &mut stack);
-        }
-        if x + 1 < wu {
-            seed(i + 1, &mut background, &mut stack);
-        }
-        if y > 0 {
-            seed(i - wu, &mut background, &mut stack);
-        }
-        if y + 1 < hu {
-            seed(i + wu, &mut background, &mut stack);
-        }
-    }
+        background[i] = true;
+        true
+    });
 
     GrayImage::from_fn(w, h, |x, y| {
         let (x, y) = (x as usize, y as usize);

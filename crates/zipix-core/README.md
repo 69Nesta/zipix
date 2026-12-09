@@ -2,7 +2,8 @@
 
 The image engine of [zipix](https://github.com/69Nesta/zipix), without its UI: decode a photo,
 rotate, flip, straighten and crop it, resize it, and encode it as JPEG, PNG, WebP, GIF or BMP,
-optionally under a maximum file size. It also has the app's export presets.
+optionally under a maximum file size. It also has the app's export presets, background removal,
+and operations on masks (connected regions, hole filling, closing).
 
 ```sh
 cargo add zipix-core
@@ -73,6 +74,26 @@ With `ai`, the build downloads a ready-made ONNX Runtime and links it in. On Win
   copies the file byte for byte, metadata included.
 - `decode` and `render` work in memory, without writing anything.
 - One photo at a time: for a batch, run `process` on several threads (e.g. with `rayon`).
+
+## Masks
+
+`mask` works on black-and-white masks (`GrayImage`, nonzero is foreground): connected regions
+with their bounding boxes, hole filling, and dilation, erosion and closing with a square. For
+example, to find the shapes on a plain backdrop:
+
+```rust
+use zipix_core::mask::{self, Connectivity};
+
+let img = image::open("sheet.png")?.to_luma8();
+let shapes = image::GrayImage::from_fn(img.width(), img.height(), |x, y| {
+    image::Luma([if img.get_pixel(x, y).0[0] < 200 { 255 } else { 0 }]) // darker than the backdrop
+});
+let solid = mask::fill_holes(&mask::close(&shapes, 3), Connectivity::Four);
+let (_labels, regions) = mask::connected_components(&solid, Connectivity::Eight);
+for r in regions {
+    println!("#{}: {}×{} at ({}, {}), {} px", r.label, r.width, r.height, r.x, r.y, r.area);
+}
+```
 
 ## License
 
