@@ -123,12 +123,13 @@ sudo ln -sf /Applications/zipix.app/Contents/MacOS/zipix /usr/local/bin/zipix
 
 ### As a Rust library
 
-The image engine (edits, resizing, encoding, presets) is its own crate, `zipix-core`, with no UI
-dependencies. See [`crates/zipix-core`](crates/zipix-core/README.md).
+The image engine (edits, resizing, encoding, presets, background removal, mask operations) is
+its own crate, [`zipix-core`](https://crates.io/crates/zipix-core), with no UI dependencies. See
+[`crates/zipix-core`](crates/zipix-core/README.md).
 
 ```toml
 [dependencies]
-zipix-core = { git = "https://github.com/69Nesta/zipix" }
+zipix-core = "0.4"
 ```
 
 ### Keyboard shortcuts
@@ -170,6 +171,7 @@ make screenshots  # retake the README screenshots (macOS, screen unlocked)
 | `src/menu.rs` | The menu bar and app-wide actions (quit, hide, settings…). |
 | `src/settings_window.rs` | The settings window: models, remove.bg key, files. |
 | `crates/zipix-core/src/background.rs` | Background removal: plain color, AI model (ONNX Runtime), remove.bg. |
+| `crates/zipix-core/src/mask.rs` | Mask operations: connected regions, hole filling, dilate / erode / close. |
 | `src/main.rs` | App startup (or the command line) and Finder "Open With" handling. |
 | `examples/icon.rs` | Draws the app icon in code. |
 | `examples/demo_photos.rs` | Generates the demo landscapes used in the screenshots. |

@@ -41,11 +41,29 @@
 //! # Ok::<(), zipix_core::Error>(())
 //! ```
 //!
+//! [`mask`] works on black-and-white masks: connected regions with their bounding
+//! boxes, hole filling, and dilation, erosion and closing with a square.
+//!
+//! ```
+//! use image::{GrayImage, Luma};
+//! use zipix_core::mask::{self, Connectivity};
+//!
+//! // A ring, filled into a solid square, then found as one region.
+//! let ring = GrayImage::from_fn(9, 9, |x, y| {
+//!     let edge = x == 2 || x == 6 || y == 2 || y == 6;
+//!     Luma([if (2..7).contains(&x) && (2..7).contains(&y) && edge { 255 } else { 0 }])
+//! });
+//! let solid = mask::fill_holes(&ring, Connectivity::Four);
+//! let (_labels, regions) = mask::connected_components(&solid, Connectivity::Eight);
+//! assert_eq!((regions[0].x, regions[0].width, regions[0].area), (2, 5, 25));
+//! ```
+//!
 //! To work in memory instead of on files, use [`decode`] and [`render`].
 //! [`process`] handles one photo at a time; run it on many threads (e.g. with
 //! `rayon`) for a batch.
 
 pub mod background;
+pub mod mask;
 pub mod preset;
 pub mod resize;
 
