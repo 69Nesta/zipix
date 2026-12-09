@@ -1,6 +1,6 @@
 [package]
 name = "zipix-core"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Resize, crop, straighten and convert photos: the image engine of the zipix app, without its UI"
