@@ -3,8 +3,10 @@
 //! - [`Background::Color`]: a plain backdrop (white sheet, green screen…), cleared
 //!   from the edges inward. Instant, no extra dependencies.
 //! - [`Background::Ai`]: a model run on this machine with
-//!   [tract](https://github.com/sonos/tract), in two qualities (see [`AiModel`]).
-//!   Needs the `ai` feature; the model is downloaded once, see [`download_model`].
+//!   [ONNX Runtime](https://onnxruntime.ai) (Core ML on macOS, DirectML on Windows),
+//!   or [tract](https://github.com/sonos/tract) on Intel Macs, in two qualities (see
+//!   [`AiModel`]). Needs the `ai` feature; the model is downloaded once, see
+//!   [`download_model`].
 //! - [`Background::Api`]: the [remove.bg](https://www.remove.bg) service. Needs the
 //!   `api` feature and an API key; each photo is uploaded to remove.bg.
 //!
@@ -315,6 +317,11 @@ pub fn models_dir() -> Option<PathBuf> {
     Some(dirs::data_local_dir()?.join("zipix").join("models"))
 }
 
+/// Where Core ML keeps the models compiled for this Mac, in [`models_dir`].
+fn coreml_cache_dir() -> Option<PathBuf> {
+    Some(models_dir()?.join("coreml"))
+}
+
 /// Where a model is kept, in [`models_dir`].
 pub fn model_path(model: AiModel) -> Option<PathBuf> {
     Some(models_dir()?.join(model.spec().file))
@@ -327,6 +334,14 @@ pub fn remove_model(model: AiModel) -> std::io::Result<bool> {
     let Some(path) = model_path(model) else {
         return Ok(false);
     };
+    // Compiled copies of the models (macOS); rebuilt when next needed.
+    if let Some(cache) = coreml_cache_dir() {
+        match fs::remove_dir_all(cache) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
     let mut removed = false;
     for file in [path.with_extension("part"), path] {
         match fs::remove_file(&file) {
@@ -350,23 +365,16 @@ mod ai {
     use std::fs;
     use std::io::{Read, Write};
     use std::path::PathBuf;
-    use std::sync::{Arc, Condvar, Mutex, Once};
+    use std::sync::Mutex;
 
     use image::imageops::FilterType;
     use image::{DynamicImage, GrayImage};
     use sha2::{Digest, Sha256};
-    use tract_onnx::prelude::*;
 
     use super::{AiModel, MODELS_URL, model_path, model_ready};
     use crate::resize::Error;
 
-    /// A run of the Best model needs about 1 GB of memory: at most this many at once.
-    const MAX_BEST_RUNS: usize = 2;
-
-    static PLANS: Mutex<[Option<Arc<TypedRunnableModel>>; 2]> = Mutex::new([None, None]);
     static DOWNLOAD: Mutex<()> = Mutex::new(());
-    static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
-    static THREADS: Once = Once::new();
 
     fn err(e: impl std::fmt::Display) -> Error {
         Error::Background(e.to_string())
@@ -374,6 +382,10 @@ mod ai {
 
     fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn load_failed(e: impl std::fmt::Display) -> Error {
+        err(format!("couldn't load the background model: {e}"))
     }
 
     /// Download a model if it isn't there yet. `progress` gets the bytes
@@ -432,87 +444,25 @@ mod ai {
         Ok(path)
     }
 
-    fn plan(model: AiModel) -> Result<Arc<TypedRunnableModel>, Error> {
-        // Matrix products on every core: about twice as fast as tract's default.
-        THREADS.call_once(|| {
-            use tract_linalg::multithread::{Executor, set_default_executor};
-            let n = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-            set_default_executor(Executor::multithread_with_name(n, "zipix-ai"));
-        });
-        let slot = model as usize;
-        let mut plans = lock(&PLANS);
-        if let Some(p) = &plans[slot] {
-            return Ok(Arc::clone(p));
-        }
-        let path = download_model(model, &mut |_, _| {})?;
-        let side = model.spec().side;
-        let onnx = tract_onnx::onnx();
-        let failed =
-            |e: &dyn std::fmt::Display| err(format!("couldn't load the background model: {e}"));
-        let mut proto = onnx.proto_model_for_path(&path).map_err(|e| failed(&e))?;
-        // U²-Net resizes with PyTorch's "half pixel" rule, which tract doesn't know;
-        // for these upsamplings it is the same as ONNX's own.
-        for node in proto.graph.iter_mut().flat_map(|g| g.node.iter_mut()) {
-            for attr in &mut node.attribute {
-                if attr.name == "coordinate_transformation_mode" && attr.s == b"pytorch_half_pixel"
-                {
-                    attr.s = b"half_pixel".to_vec();
-                }
-            }
-        }
-        let loaded = onnx
-            .model_for_proto_model(&proto)
-            .and_then(|m| m.with_input_fact(0, f32::fact([1, 3, side, side]).into()))
-            .and_then(|m| m.into_optimized())
-            .and_then(|m| m.into_runnable())
-            .map_err(|e| failed(&e))?;
-        plans[slot] = Some(Arc::clone(&loaded));
-        Ok(loaded)
-    }
-
-    /// Holds one of the [`MAX_BEST_RUNS`] slots until dropped.
-    struct Slot;
-
-    impl Slot {
-        fn take() -> Self {
-            let (count, freed) = &RUNNING;
-            let mut n = lock(count);
-            while *n >= MAX_BEST_RUNS {
-                n = freed
-                    .wait(n)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-            *n += 1;
-            Slot
-        }
-    }
-
-    impl Drop for Slot {
-        fn drop(&mut self) {
-            let (count, freed) = &RUNNING;
-            *lock(count) -= 1;
-            freed.notify_one();
-        }
-    }
-
     pub fn ai_mask(img: &DynamicImage, model: AiModel) -> Result<GrayImage, Error> {
-        let plan = plan(model)?;
         let spec = model.spec();
         let size = spec.side;
         // Model inputs are small squares (320 or 1024), well within u32.
         let side = size as u32;
         let small = img.resize_exact(side, side, FilterType::Triangle).to_rgb8();
-        let input: Tensor =
-            tract_ndarray::Array4::from_shape_fn((1, 3, size, size), |(_, c, y, x)| {
-                (f32::from(small.get_pixel(x as u32, y as u32)[c]) / 255.0 - spec.mean[c])
-                    / spec.std[c]
-            })
-            .into();
-        let output = {
-            let _slot = (model == AiModel::Best).then(Slot::take);
-            plan.run(tvec!(input.into())).map_err(err)?
-        };
-        let values = output[0].to_plain_array_view::<f32>().map_err(err)?;
+        // 1×3×side×side: one plane per channel.
+        let plane = size * size;
+        let mut input = vec![0.0; 3 * plane];
+        for (i, p) in small.pixels().enumerate() {
+            for c in 0..3 {
+                input[c * plane + i] = (f32::from(p[c]) / 255.0 - spec.mean[c]) / spec.std[c];
+            }
+        }
+        let values = engine::run(model, input)?;
+        if values.len() < plane {
+            return Err(err("the background model gave an unexpected result"));
+        }
+        let values = &values[..plane];
         let (lo, hi) = values
             .iter()
             .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
@@ -530,6 +480,209 @@ mod ai {
             img.height(),
             FilterType::Triangle,
         ))
+    }
+
+    /// ONNX Runtime, on the GPU or Neural Engine when there is one: Core ML on
+    /// macOS, DirectML on Windows. Falls back to the CPU on its own.
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    mod engine {
+        use std::sync::{Arc, Mutex};
+
+        use ort::environment::Environment;
+        use ort::ep::ExecutionProviderDispatch;
+        use ort::session::Session;
+        use ort::value::Tensor;
+
+        use super::{AiModel, Error, download_model, err, load_failed, lock};
+
+        struct Loaded {
+            env: Option<Environment>,
+            sessions: [Option<Arc<Mutex<Session>>>; 2],
+        }
+
+        static LOADED: Mutex<Loaded> = Mutex::new(Loaded {
+            env: None,
+            sessions: [None, None],
+        });
+
+        /// The accelerator to try first; ONNX Runtime keeps what it can't run on the CPU.
+        fn providers() -> Vec<ExecutionProviderDispatch> {
+            vec![
+                #[cfg(target_os = "macos")]
+                coreml(),
+                #[cfg(windows)]
+                ort::ep::DirectML::default().build(),
+            ]
+        }
+
+        #[cfg(target_os = "macos")]
+        fn coreml() -> ExecutionProviderDispatch {
+            use ort::ep::coreml::{ComputeUnits, ModelFormat};
+            // The older NeuralNetwork format: ISNet doesn't build as an ML Program,
+            // and it is the faster of the two for U²-Net.
+            let coreml = ort::ep::CoreML::default()
+                .with_model_format(ModelFormat::NeuralNetwork)
+                .with_compute_units(ComputeUnits::All);
+            // The first load compiles the model for the Neural Engine (about 10 s
+            // for Best); kept on disk, later loads take a fraction of a second.
+            match super::super::coreml_cache_dir() {
+                Some(dir) => coreml.with_model_cache_dir(dir.display()).build(),
+                None => coreml.build(),
+            }
+        }
+
+        fn load(
+            env: &Environment,
+            path: &std::path::Path,
+            accelerated: bool,
+        ) -> ort::Result<Session> {
+            let mut builder = Session::builder(env)?;
+            if !accelerated {
+                return builder.commit_from_file(path);
+            }
+            // DirectML can't run nodes in parallel nor reuse memory patterns.
+            #[cfg(windows)]
+            {
+                builder = builder
+                    .with_parallel_execution(false)?
+                    .with_memory_pattern(false)?;
+            }
+            builder
+                .with_execution_providers(providers())?
+                .commit_from_file(path)
+        }
+
+        fn session(model: AiModel) -> Result<Arc<Mutex<Session>>, Error> {
+            let slot = model as usize;
+            let mut loaded = lock(&LOADED);
+            if let Some(s) = &loaded.sessions[slot] {
+                return Ok(Arc::clone(s));
+            }
+            let path = download_model(model, &mut |_, _| {})?;
+            let env = match &loaded.env {
+                Some(env) => env.clone(),
+                None => {
+                    let env = ort::init()
+                        .with_name("zipix")
+                        .build()
+                        .map_err(load_failed)?;
+                    loaded.env = Some(env.clone());
+                    env
+                }
+            };
+            // If the GPU won't take the model, the CPU will.
+            let session = load(&env, &path, true)
+                .or_else(|_| load(&env, &path, false))
+                .map_err(load_failed)?;
+            let session = Arc::new(Mutex::new(session));
+            loaded.sessions[slot] = Some(Arc::clone(&session));
+            Ok(session)
+        }
+
+        /// Runs the model on a 1×3×side×side input; returns its first output.
+        pub fn run(model: AiModel, input: Vec<f32>) -> Result<Vec<f32>, Error> {
+            let session = session(model)?;
+            let side = model.spec().side;
+            let input = Tensor::from_array(([1, 3, side, side], input)).map_err(err)?;
+            // One run at a time per model: the GPU is busy anyway, and on the CPU
+            // a run already uses every core.
+            let mut session = lock(&session);
+            let outputs = session.run(ort::inputs![input]).map_err(err)?;
+            let (_, values) = outputs[0].try_extract_tensor::<f32>().map_err(err)?;
+            Ok(values.to_vec())
+        }
+    }
+
+    /// tract (pure Rust, CPU) where ONNX Runtime has no ready-made build: Intel Macs.
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    mod engine {
+        use std::sync::{Arc, Condvar, Mutex, Once};
+
+        use tract_onnx::prelude::*;
+
+        use super::{AiModel, Error, download_model, err, load_failed, lock};
+
+        /// A run of the Best model needs about 1 GB of memory: at most this many at once.
+        const MAX_BEST_RUNS: usize = 2;
+
+        static PLANS: Mutex<[Option<Arc<TypedRunnableModel>>; 2]> = Mutex::new([None, None]);
+        static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+        static THREADS: Once = Once::new();
+
+        fn plan(model: AiModel) -> Result<Arc<TypedRunnableModel>, Error> {
+            // Matrix products on every core: about twice as fast as tract's default.
+            THREADS.call_once(|| {
+                use tract_linalg::multithread::{Executor, set_default_executor};
+                let n = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+                set_default_executor(Executor::multithread_with_name(n, "zipix-ai"));
+            });
+            let slot = model as usize;
+            let mut plans = lock(&PLANS);
+            if let Some(p) = &plans[slot] {
+                return Ok(Arc::clone(p));
+            }
+            let path = download_model(model, &mut |_, _| {})?;
+            let side = model.spec().side;
+            let onnx = tract_onnx::onnx();
+            let mut proto = onnx.proto_model_for_path(&path).map_err(load_failed)?;
+            // U²-Net resizes with PyTorch's "half pixel" rule, which tract doesn't know;
+            // for these upsamplings it is the same as ONNX's own.
+            for node in proto.graph.iter_mut().flat_map(|g| g.node.iter_mut()) {
+                for attr in &mut node.attribute {
+                    if attr.name == "coordinate_transformation_mode"
+                        && attr.s == b"pytorch_half_pixel"
+                    {
+                        attr.s = b"half_pixel".to_vec();
+                    }
+                }
+            }
+            let loaded = onnx
+                .model_for_proto_model(&proto)
+                .and_then(|m| m.with_input_fact(0, f32::fact([1, 3, side, side]).into()))
+                .and_then(|m| m.into_optimized())
+                .and_then(|m| m.into_runnable())
+                .map_err(load_failed)?;
+            plans[slot] = Some(Arc::clone(&loaded));
+            Ok(loaded)
+        }
+
+        /// Holds one of the [`MAX_BEST_RUNS`] slots until dropped.
+        struct Slot;
+
+        impl Slot {
+            fn take() -> Self {
+                let (count, freed) = &RUNNING;
+                let mut n = lock(count);
+                while *n >= MAX_BEST_RUNS {
+                    n = freed
+                        .wait(n)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                *n += 1;
+                Slot
+            }
+        }
+
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                let (count, freed) = &RUNNING;
+                *lock(count) -= 1;
+                freed.notify_one();
+            }
+        }
+
+        /// Runs the model on a 1×3×side×side input; returns its first output.
+        pub fn run(model: AiModel, input: Vec<f32>) -> Result<Vec<f32>, Error> {
+            let plan = plan(model)?;
+            let side = model.spec().side;
+            let input = Tensor::from_shape(&[1, 3, side, side], &input).map_err(err)?;
+            let output = {
+                let _slot = (model == AiModel::Best).then(Slot::take);
+                plan.run(tvec!(input.into())).map_err(err)?
+            };
+            let values = output[0].to_plain_array_view::<f32>().map_err(err)?;
+            Ok(values.iter().copied().collect())
+        }
     }
 }
 

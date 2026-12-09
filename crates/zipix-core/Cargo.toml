@@ -17,14 +17,29 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Background removal: "ai" runs a model on this machine (downloaded on first use),
 # "api" sends photos to remove.bg. Removing a plain color needs neither.
-tract-onnx = { version = "0.23", optional = true }
-# Lets tract use every core (about twice as fast).
-tract-linalg = { version = "0.23", features = ["multithread-mm"], optional = true }
 ureq = { version = "3", default-features = false, features = ["native-tls", "multipart"], optional = true }
 sha2 = { version = "0.10", optional = true }
 
+# The "ai" model runs with ONNX Runtime, linked in statically, on the GPU or Neural
+# Engine when there is one: Core ML on macOS, DirectML on Windows (the CPU on Linux).
+[target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "api-31"], optional = true }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["coreml"], optional = true }
+
+# DirectML.dll comes with it and must ship next to the .exe: copy-dylibs puts it in target/.
+[target.'cfg(windows)'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["directml", "copy-dylibs"], optional = true }
+
+# ONNX Runtime has no ready-made build for Intel Macs: tract (pure Rust, CPU) there.
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
+tract-onnx = { version = "0.23", optional = true }
+# Lets tract use every core (about twice as fast).
+tract-linalg = { version = "0.23", features = ["multithread-mm"], optional = true }
+
 [features]
-ai = ["dep:tract-onnx", "dep:tract-linalg", "dep:ureq", "dep:sha2"]
+ai = ["dep:ort", "dep:tract-onnx", "dep:tract-linalg", "dep:ureq", "dep:sha2"]
 api = ["dep:ureq"]
 
 [[example]]

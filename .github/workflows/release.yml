@@ -89,6 +89,8 @@ jobs:
           cargo build --release --locked
           mkdir -p "$ARCHIVE" dist
           cp "target/$CARGO_BUILD_TARGET/release/zipix.exe" README.md LICENSE "$ARCHIVE/"
+          # The DirectML that ONNX Runtime was built against (Windows' own copy is older).
+          cp -L "target/$CARGO_BUILD_TARGET/release/DirectML.dll" "$ARCHIVE/"
           7z a "dist/$ARCHIVE.zip" "$ARCHIVE"
 
       - uses: actions/upload-artifact@v4

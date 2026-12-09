@@ -53,8 +53,8 @@ process("product.jpg".as_ref(), &Settings::default(), &edits)?; // saved as a tr
 | Method | Feature | What it does |
 | --- | --- | --- |
 | `Background::Color { color, tolerance }` | none | Clears a plain backdrop from the edges inward |
-| `Background::Ai(AiModel::Best)` | `ai` | Runs ISNet locally with [tract](https://github.com/sonos/tract) (pure Rust), on all cores: about 1 s a photo. 170 MB model, downloaded on first use (`background::download_model` reports progress) |
-| `Background::Ai(AiModel::Fast)` | `ai` | U²-Net small: about 5 times faster, softer edges, 4.5 MB model |
+| `Background::Ai(AiModel::Best)` | `ai` | Runs ISNet locally with [ONNX Runtime](https://onnxruntime.ai), linked in statically: Core ML on Apple silicon (about 0.5 s an 8 MP photo), DirectML on Windows, CPU on Linux; [tract](https://github.com/sonos/tract) (pure Rust, CPU, about 1 s) on Intel Macs. 170 MB model, downloaded on first use (`background::download_model` reports progress) |
+| `Background::Ai(AiModel::Fast)` | `ai` | U²-Net small: about 3 times faster, softer edges, 4.5 MB model |
 | `Background::Api` | `api` | Uploads to [remove.bg](https://www.remove.bg); key from `Settings::background.api_key` or `REMOVE_BG_API_KEY` |
 
 ```toml
@@ -65,6 +65,9 @@ zipix-core = { version = "0.3", features = ["ai", "api"] }
 `background::models_dir()`: `model_ready`, `download_model` and `remove_model` manage them.
 `store_api_key` saves a remove.bg key (an empty key deletes it) and `api_key_source` tells
 whether one is set.
+
+With `ai`, the build downloads a ready-made ONNX Runtime and links it in. On Windows, ship the
+`DirectML.dll` it leaves in `target/<profile>/` next to your `.exe`.
 
 - `process` reads a file and writes the result; with no resize, no conversion and no edits it
   copies the file byte for byte, metadata included.
